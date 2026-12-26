@@ -36,6 +36,17 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon
 
+      - name: Publish preview release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: debug-${{ github.run_id }}
+          name: VisionStab debug ${{ github.run_id }}
+          files: app/build/outputs/apk/debug/*.apk
+          draft: false
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
