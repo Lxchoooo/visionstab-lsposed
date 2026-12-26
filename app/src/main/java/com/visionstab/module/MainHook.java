@@ -49,6 +49,11 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Set<Surface> passthrough =
             Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
+    private final Map<Surface, Boolean> previewCache =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<Surface, Boolean> encoderCache =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private boolean surfaceUtilsFailLogged;
     private final Map<Surface, Integer> surfaceFormatCache =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, int[]> surfaceSizes =
@@ -291,13 +296,54 @@ public class MainHook implements IXposedHookLoadPackage {
         if (cached != null) return cached;
         int format = -1;
         try {
-            Class<?> su = Class.forName("android.hardware.camera2.utils.SurfaceUtils");
-            Object v = su.getMethod("getSurfaceFormat", Surface.class).invoke(null, surface);
+            Class<?> su = XposedHelpers.findClass(
+                    "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
+            Object v = XposedHelpers.callStaticMethod(su, "getSurfaceFormat", surface);
             if (v instanceof Integer) format = (Integer) v;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            logSurfaceUtilsFail(t);
         }
         surfaceFormatCache.put(surface, format);
         return format;
+    }
+
+    private boolean queryIsSurfaceForPreview(Surface surface) {
+        Boolean cached = previewCache.get(surface);
+        if (cached != null) return cached;
+        boolean result = false;
+        try {
+            Class<?> su = XposedHelpers.findClass(
+                    "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
+            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForPreview", surface);
+            if (v instanceof Boolean) result = (Boolean) v;
+        } catch (Throwable t) {
+            logSurfaceUtilsFail(t);
+        }
+        previewCache.put(surface, result);
+        return result;
+    }
+
+    private boolean queryIsHwVideoEncoder(Surface surface) {
+        Boolean cached = encoderCache.get(surface);
+        if (cached != null) return cached;
+        boolean result = false;
+        try {
+            Class<?> su = XposedHelpers.findClass(
+                    "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
+            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForHwVideoEncoder", surface);
+            if (v instanceof Boolean) result = (Boolean) v;
+        } catch (Throwable t) {
+            logSurfaceUtilsFail(t);
+        }
+        encoderCache.put(surface, result);
+        return result;
+    }
+
+    private void logSurfaceUtilsFail(Throwable t) {
+        if (!surfaceUtilsFailLogged) {
+            surfaceUtilsFailLogged = true;
+            log("SurfaceUtils query failed: " + t);
+        }
     }
     private int ocWidth(OutputConfiguration oc) {
         try {
@@ -321,6 +367,13 @@ public class MainHook implements IXposedHookLoadPackage {
         return 0;
     }
     private int queryFormat(OutputConfiguration oc) {
+        try {
+            Field f = oc.getClass().getDeclaredField("mConfiguredFormat");
+            f.setAccessible(true);
+            Object v = f.get(oc);
+            if (v instanceof Integer && (Integer) v != 0) return (Integer) v;
+        } catch (Throwable ignored) {
+        }
         for (String name : new String[]{"getFormat", "getSurfaceFormat"}) {
             try {
                 Method m = oc.getClass().getMethod(name);
@@ -363,14 +416,15 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         if (w <= 0 || h <= 0) {
             try {
-                Class<?> su = Class.forName("android.hardware.camera2.utils.SurfaceUtils");
-                Object szObj = su.getMethod("getDefaultBufferSize", Surface.class)
-                        .invoke(null, original);
+                Class<?> su = XposedHelpers.findClass(
+                        "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
+                Object szObj = XposedHelpers.callStaticMethod(su, "getSurfaceSize", original);
                 if (szObj instanceof android.util.Size) {
                     w = ((android.util.Size) szObj).getWidth();
                     h = ((android.util.Size) szObj).getHeight();
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                logSurfaceUtilsFail(t);
             }
         }
         if (w <= 0 || h <= 0) {
@@ -399,6 +453,14 @@ public class MainHook implements IXposedHookLoadPackage {
             log("passthrough stream surfaceFormat=" + surfaceFormat);
             return original;
         }
+        if (queryIsHwVideoEncoder(original)) {
+            passthrough.add(original);
+            log("passthrough stream hwVideoEncoder surfaceFormat=" + surfaceFormat);
+            return original;
+        }
+        log("stream classify preview=" + queryIsSurfaceForPreview(original)
+                + " stBacked=" + isSurfaceTextureBacked(original)
+                + " surfaceFormat=" + surfaceFormat);
         synchronized (origToProxy) {
             Surface existing = origToProxy.get(original);
             if (existing != null) {
@@ -410,7 +472,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (renderer == null) {
             renderer = new GlProxyRenderer();
         }
-        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, isSurfaceTextureBacked(original));
+        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, true);
         if (proxy == null) {
             log("could not create proxy, passing through");
             return original;
