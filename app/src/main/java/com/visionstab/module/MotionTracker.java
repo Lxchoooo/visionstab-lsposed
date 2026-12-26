@@ -2,10 +2,10 @@ package com.visionstab.module;
 
 public class MotionTracker {
 
-    static final int W = 256;
-    static final int H = 144;
+    static final int W = 320;
+    static final int H = 180;
     private static final int BLOCK = 16;
-    private static final int SEARCH = 10;
+    private static final int SEARCH = 12;
     private static final int STEP = 32;
     private static final float MAX_SHIFT = 0.06f;
     private static final float MAX_ROT = 0.06f;
