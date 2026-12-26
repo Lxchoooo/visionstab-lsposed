@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.motorola.camera2</item>
+        <item>com.whatsapp</item>
+        <item>com.instagram.android</item>
+        <item>com.zhiliaoapp.musically</item>
+        <item>net.sourceforge.opencamera</item>
+        <item>org.fossify.camera</item>
+        <item>org.lineageos.aperture</item>
+        <item>com.google.android.GoogleCamera</item>
+    </string-array>
+    <string name="app_name">VisionStab</string>
+</resources>
