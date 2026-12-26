@@ -1,0 +1,193 @@
+package com.visionstab.module;
+
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
+import android.media.ImageFormat;
+import android.view.Surface;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+public class MainHook implements IXposedHookLoadPackage {
+
+    private static final String TAG = "VisionStab";
+
+    private static final Set<String> TARGETS = new java.util.HashSet<>();
+    static {
+        TARGETS.add("com.motorola.camera2");
+        TARGETS.add("com.whatsapp");
+        TARGETS.add("com.instagram.android");
+        TARGETS.add("com.zhiliaoapp.musically");
+        TARGETS.add("net.sourceforge.opencamera");
+        TARGETS.add("org.fossify.camera");
+        TARGETS.add("org.lineageos.aperture");
+        TARGETS.add("com.google.android.GoogleCamera");
+        TARGETS.add("com.android.camera2");
+    }
+
+    private GlProxyRenderer renderer;
+    private final Map<Surface, Surface> origToProxy =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<Surface, Surface> proxyToOrig =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Set<Surface> passthrough =
+            Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
+
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
+        if (!TARGETS.contains(lpparam.packageName)) {
+            return;
+        }
+        log("loaded into " + lpparam.packageName);
+
+        ClassLoader cl = lpparam.classLoader;
+
+        try {
+            Class<?> builderCls = XposedHelpers.findClass(
+                    "android.hardware.camera2.CaptureRequest$Builder", cl);
+            XC_MethodHook surfaceSwap = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length > 0 && param.args[0] instanceof Surface) {
+                        param.args[0] = proxyFor((Surface) param.args[0]);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(builderCls, "addTarget", surfaceSwap);
+            XposedBridge.hookAllMethods(builderCls, "removeTarget", surfaceSwap);
+            log("builder hooks installed");
+        } catch (Throwable t) {
+            log("builder hook failed: " + t);
+        }
+
+        try {
+            Class<?> implCls = XposedHelpers.findClass(
+                    "android.hardware.camera2.impl.CameraDeviceImpl", cl);
+            XC_MethodHook sessionHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    for (Object arg : param.args) {
+                        processSessionArg(arg);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(implCls, "createCaptureSession", sessionHook);
+            XposedBridge.hookAllMethods(implCls, "createCaptureSessionByOutputConfigurations", sessionHook);
+            log("session hooks installed");
+        } catch (Throwable t) {
+            log("session hook failed: " + t);
+        }
+    }
+
+    private void processSessionArg(Object arg) {
+        try {
+            if (arg instanceof SessionConfiguration) {
+                List<OutputConfiguration> outputs =
+                        ((SessionConfiguration) arg).getOutputConfigurations();
+                for (OutputConfiguration oc : outputs) {
+                    processOutputConfiguration(oc);
+                }
+            } else if (arg instanceof List) {
+                @SuppressWarnings("unchecked")
+                List<Object> list = (List<Object>) arg;
+                replaceInList(list);
+            }
+        } catch (Throwable t) {
+            log("processSessionArg failed: " + t);
+        }
+    }
+
+    private void replaceInList(List<Object> list) {
+        for (int i = 0; i < list.size(); i++) {
+            Object e = list.get(i);
+            if (e instanceof Surface) {
+                list.set(i, proxyFor((Surface) e));
+            } else if (e instanceof OutputConfiguration) {
+                processOutputConfiguration((OutputConfiguration) e);
+            }
+        }
+    }
+
+    private void processOutputConfiguration(OutputConfiguration oc) {
+        try {
+            Surface orig = oc.getSurface();
+            if (orig == null) return;
+            int format = queryFormat(oc);
+            if (format == ImageFormat.JPEG || format == ImageFormat.YUV_420_888) {
+                passthrough.add(orig);
+                if (ocSurface(oc) != orig) {
+                    setOcSurface(oc, orig);
+                }
+                log("passthrough stream format=" + format);
+                return;
+            }
+            setOcSurface(oc, proxyFor(orig));
+        } catch (Throwable t) {
+            log("processOutputConfiguration failed: " + t);
+        }
+    }
+
+    private int queryFormat(OutputConfiguration oc) {
+        for (String name : new String[]{"getFormat", "getSurfaceFormat"}) {
+            try {
+                Method m = oc.getClass().getMethod(name);
+                Object v = m.invoke(oc);
+                if (v instanceof Integer) return (Integer) v;
+            } catch (Throwable ignored) {
+            }
+        }
+        return -1;
+    }
+
+    private Surface ocSurface(OutputConfiguration oc) throws Exception {
+        Field f = oc.getClass().getDeclaredField("mSurface");
+        f.setAccessible(true);
+        return (Surface) f.get(oc);
+    }
+
+    private void setOcSurface(OutputConfiguration oc, Surface s) throws Exception {
+        Field f = oc.getClass().getDeclaredField("mSurface");
+        f.setAccessible(true);
+        f.set(oc, s);
+    }
+
+    private Surface proxyFor(Surface original) {
+        if (original == null || !original.isValid()) return original;
+        synchronized (passthrough) {
+            if (passthrough.contains(original)) return original;
+        }
+        synchronized (origToProxy) {
+            Surface existing = origToProxy.get(original);
+            if (existing != null) return existing;
+        }
+        if (renderer == null) {
+            renderer = new GlProxyRenderer();
+        }
+        GlProxyRenderer.Proxy proxy = renderer.createProxy(original);
+        if (proxy == null) {
+            log("could not create proxy, passing through");
+            return original;
+        }
+        synchronized (origToProxy) {
+            origToProxy.put(original, proxy.surface);
+            proxyToOrig.put(proxy.surface, original);
+        }
+        log("proxy created for target surface");
+        return proxy.surface;
+    }
+
+    private void log(String msg) {
+        XposedBridge.log(TAG + ": " + msg);
+    }
+}
