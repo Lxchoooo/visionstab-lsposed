@@ -147,23 +147,44 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private void processOutputConfiguration(OutputConfiguration oc) {
         try {
-            Surface orig = oc.getSurface();
-            if (orig == null) return;
+            List<Surface> surfaces = ocSurfaces(oc);
+            if (surfaces.isEmpty()) return;
             int format = queryFormat(oc);
-            if (format == ImageFormat.JPEG || format == ImageFormat.YUV_420_888) {
-                passthrough.add(orig);
-                if (ocSurface(oc) != orig) {
-                    setOcSurface(oc, orig);
+            boolean passthroughFormat =
+                    format == ImageFormat.JPEG || format == ImageFormat.YUV_420_888;
+            for (int i = 0; i < surfaces.size(); i++) {
+                Surface orig = surfaces.get(i);
+                if (orig == null) continue;
+                if (passthroughFormat) {
+                    passthrough.add(orig);
+                    surfaces.set(i, orig);
+                } else {
+                    surfaces.set(i, proxyFor(orig));
                 }
-                log("passthrough stream format=" + format);
-                return;
             }
-            setOcSurface(oc, proxyFor(orig));
+            if (passthroughFormat) log("passthrough stream format=" + format);
         } catch (Throwable t) {
             log("processOutputConfiguration failed: " + t);
         }
     }
 
+    private List<Surface> ocSurfaces(OutputConfiguration oc) throws Exception {
+        try {
+            Field f = oc.getClass().getDeclaredField("mSurfaces");
+            f.setAccessible(true);
+            Object v = f.get(oc);
+            if (v instanceof List) {
+                @SuppressWarnings("unchecked")
+                List<Surface> l = (List<Surface>) v;
+                return l;
+            }
+        } catch (NoSuchFieldException ignored) {
+        }
+        List<Surface> l = new java.util.ArrayList<>();
+        Surface s = oc.getSurface();
+        if (s != null) l.add(s);
+        return l;
+    }
     private int queryFormat(OutputConfiguration oc) {
         for (String name : new String[]{"getFormat", "getSurfaceFormat"}) {
             try {
