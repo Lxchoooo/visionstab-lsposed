@@ -42,6 +42,7 @@ public class GlProxyRenderer {
         public volatile float shiftY = 0f;
         public boolean loggedGeom;
         public boolean applyFullMatrix = true;
+        public boolean isTrackingSource;
     }
 
     private static final String TAG = "VisionStab/GL";
@@ -66,6 +67,26 @@ public class GlProxyRenderer {
     private int uniformSrcSize;
     private int uniformDstSize;
     private FloatBuffer quadBuffer;
+
+    private int trackFbo;
+    private int trackTex;
+    private int grayProgram;
+    private int grayAttribPos;
+    private int grayUniformTexMatrix;
+    private int grayUniformSampler;
+    private java.nio.ByteBuffer readBuffer;
+    private int trackFrameCounter;
+    private static volatile float compX;
+    private static volatile float compY;
+    private static final MotionTracker tracker = new MotionTracker();
+    private static Handler trackerHandler;
+    private static boolean trackingClaimed;
+    private static final float[] FLIP_Y_MATRIX = {
+            1f, 0f, 0f, 0f,
+            0f, -1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 1f, 0f, 1f
+    };
 
     public GlProxyRenderer() {
         thread = new HandlerThread("VisionStabGL");
@@ -105,6 +126,10 @@ public class GlProxyRenderer {
                 Proxy p = new Proxy();
                 p.target = target;
                 p.applyFullMatrix = applyFullMatrix;
+                if (!trackingClaimed) {
+                    p.isTrackingSource = true;
+                    trackingClaimed = true;
+                }
 
                 int[] tex = new int[1];
                 GLES20.glGenTextures(1, tex, 0);
@@ -177,6 +202,10 @@ public class GlProxyRenderer {
                         + p.matrix[4] + "," + p.matrix[5] + ","
                         + p.matrix[12] + "," + p.matrix[13] + "]");
             }
+            if (p.isTrackingSource) {
+                trackFrame(p);
+            }
+
             if (p.eglSurface == null) {
                 EGLSurface surf = EGL14.eglCreateWindowSurface(display, config, p.target,
                         new int[]{EGL14.EGL_NONE}, 0);
@@ -211,7 +240,7 @@ public class GlProxyRenderer {
             GLES20.glUniform1i(uniformSampler, 0);
             GLES20.glUniformMatrix4fv(uniformTexMatrix, 1, false, p.matrix, 0);
             GLES20.glUniform1f(uniformZoomInv, 1.0f / ZOOM);
-            GLES20.glUniform2f(uniformShift, p.shiftX, p.shiftY);
+            GLES20.glUniform2f(uniformShift, compX, compY);
             GLES20.glUniform2f(uniformSrcSize, w, h);
             GLES20.glUniform2f(uniformDstSize, w, h);
 
@@ -275,8 +304,132 @@ public class GlProxyRenderer {
         quadBuffer = java.nio.ByteBuffer.allocateDirect(quad.length * 4)
                 .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
         quadBuffer.put(quad).position(0);
+        initTracking();
     }
 
+    private void initTracking() {
+        try {
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            trackTex = tex[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, trackTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, MotionTracker.W, MotionTracker.H,
+                    0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+            int[] fb = new int[1];
+            GLES20.glGenFramebuffers(1, fb, 0);
+            trackFbo = fb[0];
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, trackFbo);
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D, trackTex, 0);
+            int status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                log("tracking FBO incomplete status=0x" + Integer.toHexString(status));
+                trackFbo = 0;
+                return;
+            }
+            String vertexShader =
+                    "attribute vec2 aPos;\n" +
+                    "varying vec2 vUv;\n" +
+                    "void main() {\n" +
+                    "  vUv = aPos * 0.5 + 0.5;\n" +
+                    "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
+                    "}\n";
+            String grayFragment =
+                    "#extension GL_OES_EGL_image_external : require\n" +
+                    "precision mediump float;\n" +
+                    "varying vec2 vUv;\n" +
+                    "uniform samplerExternalOES uSampler;\n" +
+                    "uniform mat4 uTexMatrix;\n" +
+                    "void main() {\n" +
+                    "  vec4 tc = uTexMatrix * vec4(vUv, 0.0, 1.0);\n" +
+                    "  float l = dot(texture2D(uSampler, tc.xy).rgb, vec3(0.299, 0.587, 0.114));\n" +
+                    "  gl_FragColor = vec4(l, l, l, 1.0);\n" +
+                    "}\n";
+            int vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader);
+            int fs = compileShader(GLES20.GL_FRAGMENT_SHADER, grayFragment);
+            grayProgram = GLES20.glCreateProgram();
+            GLES20.glAttachShader(grayProgram, vs);
+            GLES20.glAttachShader(grayProgram, fs);
+            GLES20.glBindAttribLocation(grayProgram, 0, "aPos");
+            GLES20.glLinkProgram(grayProgram);
+            int[] linkStatus = new int[1];
+            GLES20.glGetProgramiv(grayProgram, GLES20.GL_LINK_STATUS, linkStatus, 0);
+            if (linkStatus[0] == 0) {
+                log("gray program link failed");
+                trackFbo = 0;
+                return;
+            }
+            grayAttribPos = GLES20.glGetAttribLocation(grayProgram, "aPos");
+            grayUniformTexMatrix = GLES20.glGetUniformLocation(grayProgram, "uTexMatrix");
+            grayUniformSampler = GLES20.glGetUniformLocation(grayProgram, "uSampler");
+            readBuffer = java.nio.ByteBuffer.allocateDirect(MotionTracker.W * MotionTracker.H * 4)
+                    .order(java.nio.ByteOrder.nativeOrder());
+            if (trackerHandler == null) {
+                HandlerThread t = new HandlerThread("VisionStabTrack");
+                t.start();
+                trackerHandler = new Handler(t.getLooper());
+            }
+            log("tracking initialized");
+        } catch (Throwable t) {
+            log("initTracking failed: " + t);
+            trackFbo = 0;
+        }
+    }
+
+    private void trackFrame(Proxy p) {
+        if (trackFbo == 0 || grayProgram == 0) return;
+        if ((++trackFrameCounter & 1) != 0) return;
+        try {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, trackFbo);
+            GLES20.glViewport(0, 0, MotionTracker.W, MotionTracker.H);
+            GLES20.glUseProgram(grayProgram);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
+            GLES20.glUniform1i(grayUniformSampler, 0);
+            GLES20.glUniformMatrix4fv(grayUniformTexMatrix, 1, false, FLIP_Y_MATRIX, 0);
+            GLES20.glEnableVertexAttribArray(grayAttribPos);
+            GLES20.glVertexAttribPointer(grayAttribPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glDisableVertexAttribArray(grayAttribPos);
+            readBuffer.rewind();
+            GLES20.glReadPixels(0, 0, MotionTracker.W, MotionTracker.H,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuffer);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            final byte[] rgba = new byte[MotionTracker.W * MotionTracker.H * 4];
+            readBuffer.rewind();
+            readBuffer.get(rgba);
+            final long ts = System.nanoTime();
+            trackerHandler.post(() -> {
+                byte[] gray = toGrayFlipped(rgba);
+                float[] comp = tracker.process(gray, ts);
+                if (comp != null) {
+                    compX = comp[0];
+                    compY = comp[1];
+                }
+            });
+        } catch (Throwable t) {
+            log("trackFrame failed: " + t);
+        }
+    }
+
+    private static byte[] toGrayFlipped(byte[] rgba) {
+        int w = MotionTracker.W;
+        int h = MotionTracker.H;
+        byte[] gray = new byte[w * h];
+        for (int y = 0; y < h; y++) {
+            int srcRow = (h - 1 - y) * w * 4;
+            int dstRow = y * w;
+            for (int x = 0; x < w; x++) {
+                gray[dstRow + x] = rgba[srcRow + x * 4];
+            }
+        }
+        return gray;
+    }
     private void compileProgram() {
         String vertexShader =
                 "attribute vec2 aPos;\n" +

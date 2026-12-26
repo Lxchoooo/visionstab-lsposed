@@ -41,6 +41,7 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private GlProxyRenderer renderer;
+    private String currentPackage = "";
     private final Map<Surface, Surface> origToProxy =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, Surface> proxyToOrig =
@@ -68,6 +69,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGETS.contains(lpparam.packageName)) {
             return;
         }
+        currentPackage = lpparam.packageName;
         log("loaded into " + lpparam.packageName);
 
         ClassLoader cl = lpparam.classLoader;
@@ -487,7 +489,8 @@ public class MainHook implements IXposedHookLoadPackage {
         if (renderer == null) {
             renderer = new GlProxyRenderer();
         }
-        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, true);
+        boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
+        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, !tikTok);
         if (proxy == null) {
             log("could not create proxy, passing through");
             return original;
