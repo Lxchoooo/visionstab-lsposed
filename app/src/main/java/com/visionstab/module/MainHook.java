@@ -308,15 +308,19 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private void applySize(GlProxyRenderer.Proxy proxy, Surface original, int widthHint, int heightHint) {
-        int w = widthHint;
-        int h = heightHint;
-        if (w <= 0 || h <= 0) {
-            int[] sz = surfaceSizes.get(original);
-            if (sz != null) {
-                w = sz[0];
-                h = sz[1];
-            }
+        int w = 0;
+        int h = 0;
+        int[] sz = surfaceSizes.get(original);
+        if (sz != null) {
+            w = sz[0];
+            h = sz[1];
         }
+        if (w <= 0 || h <= 0) {
+            w = widthHint;
+            h = heightHint;
+        }
+        log("applySize " + w + "x" + h + " hint=" + widthHint + "x" + heightHint
+                + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none"));
         if (w > 0 && h > 0 && proxy.surfaceTexture != null) {
             try {
                 proxy.surfaceTexture.setDefaultBufferSize(w, h);
@@ -325,7 +329,6 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
     }
-
     private Surface proxyFor(Surface original, int widthHint, int heightHint) {
         if (original == null || !original.isValid()) return original;
         synchronized (passthrough) {

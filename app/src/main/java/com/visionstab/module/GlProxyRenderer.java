@@ -40,6 +40,7 @@ public class GlProxyRenderer {
         public final float[] matrix = new float[16];
         public volatile float shiftX = 0f;
         public volatile float shiftY = 0f;
+        public boolean loggedGeom;
     }
 
     private static final String TAG = "VisionStab/GL";
@@ -139,6 +140,17 @@ public class GlProxyRenderer {
         try {
             p.surfaceTexture.updateTexImage();
             p.surfaceTexture.getTransformMatrix(p.matrix);
+            if (!p.loggedGeom) {
+                p.loggedGeom = true;
+                try {
+                    android.graphics.Point bs = p.surfaceTexture.getBufferSize();
+                    log("geom srcBuffer=" + bs.x + "x" + bs.y
+                            + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
+                            + p.matrix[4] + "," + p.matrix[5] + ","
+                            + p.matrix[12] + "," + p.matrix[13] + "]");
+                } catch (Throwable ignored) {
+                }
+            }
 
             if (p.eglSurface == null) {
                 EGLSurface surf = EGL14.eglCreateWindowSurface(display, config, p.target,
