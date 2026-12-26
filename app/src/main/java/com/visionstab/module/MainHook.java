@@ -197,6 +197,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             });
+            XposedBridge.hookAllMethods(readerCls, "getSurface", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object result = param.getResult();
+                    if (result instanceof Surface) {
+                        passthrough.add((Surface) result);
+                        log("ImageReader getSurface marked passthrough");
+                    }
+                }
+            });
             log("ImageReader hook installed");
         } catch (Throwable t) {
             log("ImageReader hook failed: " + t);
@@ -410,7 +420,11 @@ public class MainHook implements IXposedHookLoadPackage {
         int w = 0;
         int h = 0;
         int[] sz = surfaceSizes.get(original);
-        if (sz != null) {
+        boolean preview = queryIsSurfaceForPreview(original);
+        if (preview && widthHint > 0 && heightHint > 0) {
+            w = widthHint;
+            h = heightHint;
+        } else if (sz != null) {
             w = sz[0];
             h = sz[1];
         }
@@ -432,7 +446,8 @@ public class MainHook implements IXposedHookLoadPackage {
             h = heightHint;
         }
         log("applySize " + w + "x" + h + " hint=" + widthHint + "x" + heightHint
-                + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none"));
+                + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none")
+                + " preview=" + preview);
         if (w > 0 && h > 0 && proxy.surfaceTexture != null) {
             try {
                 proxy.surfaceTexture.setDefaultBufferSize(w, h);
