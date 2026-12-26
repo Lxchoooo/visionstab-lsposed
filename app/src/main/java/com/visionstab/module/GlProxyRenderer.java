@@ -66,6 +66,7 @@ public class GlProxyRenderer {
     private int uniformSampler;
     private int uniformSrcSize;
     private int uniformDstSize;
+    private int uniformRot;
     private FloatBuffer quadBuffer;
 
     private int trackFbo;
@@ -78,6 +79,9 @@ public class GlProxyRenderer {
     private int trackFrameCounter;
     private static volatile float compX;
     private static volatile float compY;
+    private static volatile float compRot;
+    private static volatile float currentZoomInv = 0.87f;
+    private static int compLogCounter;
     private static final MotionTracker tracker = new MotionTracker();
     private static Handler trackerHandler;
     private static boolean trackingClaimed;
@@ -236,8 +240,9 @@ public class GlProxyRenderer {
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
             GLES20.glUniform1i(uniformSampler, 0);
             GLES20.glUniformMatrix4fv(uniformTexMatrix, 1, false, p.matrix, 0);
-            GLES20.glUniform1f(uniformZoomInv, 1.0f / ZOOM);
+            GLES20.glUniform1f(uniformZoomInv, currentZoomInv);
             GLES20.glUniform2f(uniformShift, compX, compY);
+            GLES20.glUniform1f(uniformRot, compRot);
             GLES20.glUniform2f(uniformSrcSize, w, h);
             GLES20.glUniform2f(uniformDstSize, w, h);
 
@@ -407,6 +412,15 @@ public class GlProxyRenderer {
                 if (comp != null) {
                     compX = comp[0];
                     compY = comp[1];
+                    compRot = comp[2];
+                    float need = Math.max(Math.max(Math.abs(compX), Math.abs(compY)), Math.abs(compRot) * 0.7f);
+                    float targetZoomInv = 1f - 2f * need * 1.15f;
+                    if (targetZoomInv < 0.78f) targetZoomInv = 0.78f;
+                    if (targetZoomInv > 0.97f) targetZoomInv = 0.97f;
+                    currentZoomInv += 0.08f * (targetZoomInv - currentZoomInv);
+                    if ((++compLogCounter % 90) == 0) {
+                        log("comp x=" + compX + " y=" + compY + " rot=" + compRot + " zoomInv=" + currentZoomInv);
+                    }
                 }
             });
         } catch (Throwable t) {
@@ -444,6 +458,7 @@ public class GlProxyRenderer {
                 "uniform mat4 uTexMatrix;\n" +
                 "uniform float uZoomInv;\n" +
                 "uniform vec2 uShift;\n" +
+                "uniform float uRot;\n" +
                 "uniform vec2 uSrcSize;\n" +
                 "uniform vec2 uDstSize;\n" +
                 "void main() {\n" +
@@ -455,6 +470,10 @@ public class GlProxyRenderer {
                 "  uv = (uv - 0.5) * uZoomInv + 0.5;\n" +
                 "  uv = clamp(uv, 0.001, 0.999);\n" +
                 "  vec4 tc = uTexMatrix * vec4(uv, 0.0, 1.0);\n" +
+                "  vec2 cRot = tc.xy - 0.5;\n" +
+                "  float ca = cos(uRot);\n" +
+                "  float sa = sin(uRot);\n" +
+                "  tc.xy = 0.5 + mat2(ca, sa, -sa, ca) * cRot;\n" +
                 "  tc.xy += uShift;\n" +
                 "  gl_FragColor = texture2D(uSampler, tc.xy);\n" +
                 "}\n";
@@ -478,6 +497,7 @@ public class GlProxyRenderer {
         uniformSampler = GLES20.glGetUniformLocation(program, "uSampler");
         uniformSrcSize = GLES20.glGetUniformLocation(program, "uSrcSize");
         uniformDstSize = GLES20.glGetUniformLocation(program, "uDstSize");
+        uniformRot = GLES20.glGetUniformLocation(program, "uRot");
     }
 
     private int compileShader(int type, String source) {

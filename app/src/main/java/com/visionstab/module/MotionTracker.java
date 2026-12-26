@@ -8,17 +8,21 @@ public class MotionTracker {
     private static final int SEARCH = 10;
     private static final int STEP = 32;
     private static final float MAX_SHIFT = 0.06f;
-    private static final float CUTOFF_HZ = 0.6f;
+    private static final float MAX_ROT = 0.06f;
+    private static final float CUTOFF_HZ = 0.45f;
     private static final float DEADBAND = 0.0025f;
     private static final float MAX_SAD_PER_PIXEL = 22f;
 
     private byte[] prev;
     private float posX;
     private float posY;
+    private float posA;
     private float smoothX;
     private float smoothY;
+    private float smoothA;
     private float lastShiftX;
     private float lastShiftY;
+    private float lastRot;
     private long lastNanos;
 
     public synchronized float[] process(byte[] gray, long timestampNanos) {
@@ -37,6 +41,8 @@ public class MotionTracker {
         float[] dxs = new float[64];
         float[] dys = new float[64];
         float[] sads = new float[64];
+        int[] cxs = new int[64];
+        int[] cys = new int[64];
         int count = 0;
 
         for (int cy = 24; cy + BLOCK / 2 + SEARCH < H - 8 && count < dxs.length; cy += STEP) {
@@ -46,6 +52,8 @@ public class MotionTracker {
                     dxs[count] = motion[0];
                     dys[count] = motion[1];
                     sads[count] = motion[2];
+                    cxs[count] = cx;
+                    cys[count] = cy;
                     count++;
                 }
             }
@@ -57,12 +65,19 @@ public class MotionTracker {
         float medY = median(dys, count);
 
         double sumX = 0, sumY = 0, sumSad = 0;
+        double rotNum = 0, rotDen = 0;
         int inliers = 0;
         for (int i = 0; i < count; i++) {
             if (Math.abs(dxs[i] - medX) <= 2f && Math.abs(dys[i] - medY) <= 2f) {
                 sumX += dxs[i];
                 sumY += dys[i];
                 sumSad += sads[i];
+                double rx = cxs[i] - W / 2.0;
+                double ry = cys[i] - H / 2.0;
+                double du = dxs[i] - medX;
+                double dv = dys[i] - medY;
+                rotNum += rx * dv - ry * du;
+                rotDen += rx * rx + ry * ry;
                 inliers++;
             }
         }
@@ -73,9 +88,11 @@ public class MotionTracker {
 
         float dxPix = (float) (sumX / inliers);
         float dyPix = (float) (sumY / inliers);
+        float dAng = rotDen > 1.0 ? (float) (rotNum / rotDen) : 0f;
 
         posX += dxPix / W;
         posY += dyPix / H;
+        posA += dAng;
 
         float speed = (float) Math.hypot(dxPix / W, dyPix / H) / dt;
         float cutoff = CUTOFF_HZ + 3f * Math.min(1f, speed * 1.5f);
@@ -84,27 +101,33 @@ public class MotionTracker {
         if (alpha > 0.6f) alpha = 0.6f;
         smoothX += alpha * (posX - smoothX);
         smoothY += alpha * (posY - smoothY);
+        smoothA += alpha * (posA - smoothA);
 
-        float shiftX = clamp(posX - smoothX);
-        float shiftY = clamp(smoothY - posY);
+        float shiftX = clamp(posX - smoothX, MAX_SHIFT);
+        float shiftY = clamp(smoothY - posY, MAX_SHIFT);
+        float rot = clamp(smoothA - posA, MAX_ROT);
         if (Math.abs(shiftX) < DEADBAND) shiftX = 0f;
         if (Math.abs(shiftY) < DEADBAND) shiftY = 0f;
+        if (Math.abs(rot) < 0.002f) rot = 0f;
         lastShiftX = shiftX;
         lastShiftY = shiftY;
-        return new float[]{shiftX, shiftY};
+        lastRot = rot;
+        return new float[]{shiftX, shiftY, rot};
     }
 
     private float[] decay() {
         lastShiftX *= 0.85f;
         lastShiftY *= 0.85f;
+        lastRot *= 0.85f;
         if (Math.abs(lastShiftX) < 0.001f) lastShiftX = 0f;
         if (Math.abs(lastShiftY) < 0.001f) lastShiftY = 0f;
-        return new float[]{lastShiftX, lastShiftY};
+        if (Math.abs(lastRot) < 0.001f) lastRot = 0f;
+        return new float[]{lastShiftX, lastShiftY, lastRot};
     }
 
-    private static float clamp(float v) {
-        if (v > MAX_SHIFT) return MAX_SHIFT;
-        if (v < -MAX_SHIFT) return -MAX_SHIFT;
+    private static float clamp(float v, float max) {
+        if (v > max) return max;
+        if (v < -max) return -max;
         return v;
     }
 
