@@ -41,6 +41,7 @@ public class GlProxyRenderer {
         public volatile float shiftX = 0f;
         public volatile float shiftY = 0f;
         public boolean loggedGeom;
+        public boolean applyFullMatrix = true;
     }
 
     private static final String TAG = "VisionStab/GL";
@@ -84,6 +85,10 @@ public class GlProxyRenderer {
     }
 
     public Proxy createProxy(final Surface target) {
+        return createProxy(target, true);
+    }
+
+    public Proxy createProxy(final Surface target, final boolean applyFullMatrix) {
         try {
             if (!initLatch.await(2, TimeUnit.SECONDS) || initFailed) {
                 log("EGL init failed or timed out");
@@ -99,6 +104,7 @@ public class GlProxyRenderer {
             try {
                 Proxy p = new Proxy();
                 p.target = target;
+                p.applyFullMatrix = applyFullMatrix;
 
                 int[] tex = new int[1];
                 GLES20.glGenTextures(1, tex, 0);
@@ -141,7 +147,16 @@ public class GlProxyRenderer {
         if (p.failed || initFailed) return;
         try {
             p.surfaceTexture.updateTexImage();
-            p.surfaceTexture.getTransformMatrix(p.matrix);
+            if (p.applyFullMatrix) {
+                p.surfaceTexture.getTransformMatrix(p.matrix);
+            } else {
+                java.util.Arrays.fill(p.matrix, 0f);
+                p.matrix[0] = 1f;
+                p.matrix[5] = -1f;
+                p.matrix[10] = 1f;
+                p.matrix[13] = 1f;
+                p.matrix[15] = 1f;
+            }
             float srcW = 0f;
             float srcH = 0f;
             Object bsObj = null;
@@ -157,7 +172,7 @@ public class GlProxyRenderer {
             }
             if (!p.loggedGeom) {
                 p.loggedGeom = true;
-                log("geom srcBuffer=" + bsObj
+                log("geom fullMatrix=" + p.applyFullMatrix + " srcBuffer=" + bsObj
                         + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
                         + p.matrix[4] + "," + p.matrix[5] + ","
                         + p.matrix[12] + "," + p.matrix[13] + "]");

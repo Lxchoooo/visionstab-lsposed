@@ -344,6 +344,11 @@ public class MainHook implements IXposedHookLoadPackage {
         f.set(oc, s);
     }
 
+    private boolean isSurfaceTextureBacked(Surface surface) {
+        synchronized (textureToSurface) {
+            return textureToSurface.containsValue(surface);
+        }
+    }
     private Surface proxyFor(Surface original) {
         return proxyFor(original, 0, 0);
     }
@@ -405,7 +410,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (renderer == null) {
             renderer = new GlProxyRenderer();
         }
-        GlProxyRenderer.Proxy proxy = renderer.createProxy(original);
+        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, isSurfaceTextureBacked(original));
         if (proxy == null) {
             log("could not create proxy, passing through");
             return original;
@@ -416,7 +421,7 @@ public class MainHook implements IXposedHookLoadPackage {
             proxyToOrig.put(proxy.surface, original);
             origProxyObj.put(original, proxy);
         }
-        log("proxy created for target surface");
+        log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix);
         return proxy.surface;
     }
     private void log(String msg) {
