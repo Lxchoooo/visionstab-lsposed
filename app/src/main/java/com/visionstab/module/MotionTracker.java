@@ -9,8 +9,10 @@ public class MotionTracker {
     private static final int STEP = 32;
     private static final float MAX_SHIFT = 0.06f;
     private static final float MAX_ROT = 0.06f;
-    private static final float CUTOFF_HZ = 0.45f;
-    private static final float DEADBAND = 0.0025f;
+    private static final float CUTOFF_HZ = 0.35f;
+    private static final float DEADBAND = 0.0032f;
+    private static final float DEADBAND_Y = 0.0045f;
+    private static final float ROT_DEADBAND = 0.0038f;
     private static final float MAX_SAD_PER_PIXEL = 22f;
 
     private byte[] prev;
@@ -23,6 +25,10 @@ public class MotionTracker {
     private float lastShiftX;
     private float lastShiftY;
     private float lastRot;
+    private float smoothSpeed;
+    private float outShiftX;
+    private float outShiftY;
+    private float outRot;
     private long lastNanos;
 
     public synchronized float[] process(byte[] gray, long timestampNanos) {
@@ -64,20 +70,22 @@ public class MotionTracker {
         float medX = median(dxs, count);
         float medY = median(dys, count);
 
-        double sumX = 0, sumY = 0, sumSad = 0;
+        double sumX = 0, sumY = 0, sumSad = 0, sumW = 0;
         double rotNum = 0, rotDen = 0;
         int inliers = 0;
         for (int i = 0; i < count; i++) {
             if (Math.abs(dxs[i] - medX) <= 2f && Math.abs(dys[i] - medY) <= 2f) {
-                sumX += dxs[i];
-                sumY += dys[i];
+                double wgt = 1.0 / (1.0 + sads[i] * 0.12);
+                sumW += wgt;
+                sumX += wgt * dxs[i];
+                sumY += wgt * dys[i];
                 sumSad += sads[i];
                 double rx = cxs[i] - W / 2.0;
                 double ry = cys[i] - H / 2.0;
                 double du = dxs[i] - medX;
                 double dv = dys[i] - medY;
-                rotNum += rx * dv - ry * du;
-                rotDen += rx * rx + ry * ry;
+                rotNum += wgt * (rx * dv - ry * du);
+                rotDen += wgt * (rx * rx + ry * ry);
                 inliers++;
             }
         }
@@ -86,8 +94,8 @@ public class MotionTracker {
         float meanSadPerPixel = (float) (sumSad / inliers / (BLOCK * BLOCK));
         if (meanSadPerPixel > MAX_SAD_PER_PIXEL) return decay();
 
-        float dxPix = (float) (sumX / inliers);
-        float dyPix = (float) (sumY / inliers);
+        float dxPix = (float) (sumX / sumW);
+        float dyPix = (float) (sumY / sumW);
         float dAng = rotDen > 1.0 ? (float) (rotNum / rotDen) : 0f;
 
         posX += dxPix / W;
@@ -95,39 +103,69 @@ public class MotionTracker {
         posA += dAng;
 
         float speed = (float) Math.hypot(dxPix / W, dyPix / H) / dt;
-        float cutoff = CUTOFF_HZ + 3f * Math.min(1f, speed * 1.5f);
+        smoothSpeed += 0.08f * (speed - smoothSpeed);
+        float adapt = Math.min(1f, smoothSpeed * 1.5f);
+        float cutoff = CUTOFF_HZ + 1.6f * adapt;
         float alpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * cutoff * dt));
         if (alpha < 0.02f) alpha = 0.02f;
         if (alpha > 0.6f) alpha = 0.6f;
+        float rotCutoff = 0.30f + 0.8f * adapt;
+        float rotAlpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * rotCutoff * dt));
+        if (rotAlpha < 0.015f) rotAlpha = 0.015f;
+        if (rotAlpha > 0.45f) rotAlpha = 0.45f;
         smoothX += alpha * (posX - smoothX);
         smoothY += alpha * (posY - smoothY);
-        smoothA += alpha * (posA - smoothA);
+        smoothA += rotAlpha * (posA - smoothA);
 
         float shiftX = clamp(posX - smoothX, MAX_SHIFT);
         float shiftY = clamp(smoothY - posY, MAX_SHIFT);
         float rot = clamp(smoothA - posA, MAX_ROT);
-        if (Math.abs(shiftX) < DEADBAND) shiftX = 0f;
-        if (Math.abs(shiftY) < DEADBAND) shiftY = 0f;
-        if (Math.abs(rot) < 0.002f) rot = 0f;
-        lastShiftX = shiftX;
-        lastShiftY = shiftY;
-        lastRot = rot;
-        return new float[]{shiftX, shiftY, rot};
+        shiftX = softDeadband(shiftX, DEADBAND);
+        shiftY = softDeadband(shiftY, DEADBAND_Y);
+        rot = softDeadband(rot, ROT_DEADBAND);
+        float diffX = shiftX - outShiftX;
+        float diffY = shiftY - outShiftY;
+        float big = Math.max(Math.abs(diffX), Math.abs(diffY));
+        float outAlpha = big > 0.012f ? 0.85f : 0.45f;
+        outShiftX += clampStep(diffX * outAlpha, 0.008f);
+        outShiftY += clampStep(diffY * outAlpha, 0.008f);
+        float diffR = rot - outRot;
+        float rotOutAlpha = Math.abs(diffR) > 0.010f ? 0.70f : 0.30f;
+        outRot += clampStep(diffR * rotOutAlpha, 0.004f);
+        lastShiftX = outShiftX;
+        lastShiftY = outShiftY;
+        lastRot = outRot;
+        return new float[]{outShiftX, outShiftY, outRot};
     }
 
     private float[] decay() {
-        lastShiftX *= 0.85f;
-        lastShiftY *= 0.85f;
-        lastRot *= 0.85f;
-        if (Math.abs(lastShiftX) < 0.001f) lastShiftX = 0f;
-        if (Math.abs(lastShiftY) < 0.001f) lastShiftY = 0f;
-        if (Math.abs(lastRot) < 0.001f) lastRot = 0f;
+        outShiftX *= 0.85f;
+        outShiftY *= 0.85f;
+        outRot *= 0.85f;
+        if (Math.abs(outShiftX) < 0.001f) outShiftX = 0f;
+        if (Math.abs(outShiftY) < 0.001f) outShiftY = 0f;
+        if (Math.abs(outRot) < 0.001f) outRot = 0f;
+        lastShiftX = outShiftX;
+        lastShiftY = outShiftY;
+        lastRot = outRot;
         return new float[]{lastShiftX, lastShiftY, lastRot};
     }
 
     private static float clamp(float v, float max) {
         if (v > max) return max;
         if (v < -max) return -max;
+        return v;
+    }
+
+    private static float softDeadband(float v, float db) {
+        float a = Math.abs(v);
+        if (a <= db) return 0f;
+        return (v > 0f ? 1f : -1f) * (a - db);
+    }
+
+    private static float clampStep(float v, float maxStep) {
+        if (v > maxStep) return maxStep;
+        if (v < -maxStep) return -maxStep;
         return v;
     }
 

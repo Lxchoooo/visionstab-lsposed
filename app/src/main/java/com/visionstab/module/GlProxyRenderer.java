@@ -80,7 +80,7 @@ public class GlProxyRenderer {
     private static volatile float compX;
     private static volatile float compY;
     private static volatile float compRot;
-    private static volatile float currentZoomInv = 0.87f;
+    private static volatile float currentZoomInv = 0.93f;
     private static int compLogCounter;
     private static final MotionTracker tracker = new MotionTracker();
     private static Handler trackerHandler;
@@ -414,10 +414,10 @@ public class GlProxyRenderer {
                     compY = comp[1];
                     compRot = comp[2];
                     float need = Math.max(Math.max(Math.abs(compX), Math.abs(compY)), Math.abs(compRot) * 0.7f);
-                    float targetZoomInv = 1f - 2f * need * 1.15f;
-                    if (targetZoomInv < 0.78f) targetZoomInv = 0.78f;
-                    if (targetZoomInv > 0.97f) targetZoomInv = 0.97f;
-                    currentZoomInv += 0.08f * (targetZoomInv - currentZoomInv);
+                    float targetZoomInv = need < 0.006f ? 0.95f : 1f - 2f * need * 1.15f;
+                    if (targetZoomInv < 0.84f) targetZoomInv = 0.84f;
+                    if (targetZoomInv > 0.95f) targetZoomInv = 0.95f;
+                    currentZoomInv += 0.02f * (targetZoomInv - currentZoomInv);
                     if ((++compLogCounter % 90) == 0) {
                         log("comp x=" + compX + " y=" + compY + " rot=" + compRot + " zoomInv=" + currentZoomInv);
                     }
