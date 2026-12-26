@@ -45,6 +45,10 @@ jobs:
             echo "Generated new signing key, saving it to the signing-key release"
             gh release create signing-key ~/.android/debug.keystore#keystore.jks -R ${{ github.repository }} --title "Signing key (temporary)" --notes "Temporary fixed debug signing key for VisionStab CI builds. Anyone can download it; do not use for production signing." --prerelease || echo "WARNING: could not save signing key release; signature will change next run"
           fi
+          echo "Keystore after restore/generate:"
+          ls -l ~/.android/debug.keystore
+          sha256sum ~/.android/debug.keystore
+          keytool -list -keystore ~/.android/debug.keystore -storepass android 2>/dev/null | grep -i SHA256 || true
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
 
