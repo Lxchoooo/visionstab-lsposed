@@ -143,8 +143,8 @@ public class GlProxyRenderer {
             if (!p.loggedGeom) {
                 p.loggedGeom = true;
                 try {
-                    android.graphics.Point bs = p.surfaceTexture.getBufferSize();
-                    log("geom srcBuffer=" + bs.x + "x" + bs.y
+                    Object bs = p.surfaceTexture.getClass().getMethod("getBufferSize").invoke(p.surfaceTexture);
+                    log("geom srcBuffer=" + bs
                             + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
                             + p.matrix[4] + "," + p.matrix[5] + ","
                             + p.matrix[12] + "," + p.matrix[13] + "]");
