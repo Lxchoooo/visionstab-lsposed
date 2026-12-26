@@ -2,7 +2,7 @@ package com.visionstab.module;
 
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
-import android.media.ImageFormat;
+import android.graphics.ImageFormat;
 import android.view.Surface;
 
 import java.lang.reflect.Field;

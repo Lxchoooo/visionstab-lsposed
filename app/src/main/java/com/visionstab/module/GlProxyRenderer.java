@@ -212,7 +212,7 @@ public class GlProxyRenderer {
         };
         EGLConfig[] configs = new EGLConfig[1];
         int[] numConfigs = new int[1];
-        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, numConfigs, 0) || numConfigs[0] < 1) {
+        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, configs.length, numConfigs, 0) || numConfigs[0] < 1) {
             throw new IllegalStateException("no EGL config");
         }
         config = configs[0];
