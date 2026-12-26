@@ -141,14 +141,7 @@ public class GlProxyRenderer {
         if (p.failed || initFailed) return;
         try {
             p.surfaceTexture.updateTexImage();
-            float[] origMatrix = new float[16];
-            p.surfaceTexture.getTransformMatrix(origMatrix);
-            java.util.Arrays.fill(p.matrix, 0f);
-            p.matrix[0] = 1f;
-            p.matrix[5] = origMatrix[5] < 0 ? -1f : 1f;
-            p.matrix[10] = 1f;
-            p.matrix[15] = 1f;
-            if (p.matrix[5] < 0) p.matrix[13] = 1f;
+            p.surfaceTexture.getTransformMatrix(p.matrix);
             float srcW = 0f;
             float srcH = 0f;
             Object bsObj = null;
@@ -165,9 +158,9 @@ public class GlProxyRenderer {
             if (!p.loggedGeom) {
                 p.loggedGeom = true;
                 log("geom srcBuffer=" + bsObj
-                        + " origMatrix=[" + origMatrix[0] + "," + origMatrix[1] + ","
-                        + origMatrix[4] + "," + origMatrix[5] + ","
-                        + origMatrix[12] + "," + origMatrix[13] + "]");
+                        + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
+                        + p.matrix[4] + "," + p.matrix[5] + ","
+                        + p.matrix[12] + "," + p.matrix[13] + "]");
             }
             if (p.eglSurface == null) {
                 EGLSurface surf = EGL14.eglCreateWindowSurface(display, config, p.target,
@@ -204,9 +197,7 @@ public class GlProxyRenderer {
             GLES20.glUniformMatrix4fv(uniformTexMatrix, 1, false, p.matrix, 0);
             GLES20.glUniform1f(uniformZoomInv, 1.0f / ZOOM);
             GLES20.glUniform2f(uniformShift, p.shiftX, p.shiftY);
-            float effSrcW = srcW > 0 ? srcW : w;
-            float effSrcH = srcH > 0 ? srcH : h;
-            GLES20.glUniform2f(uniformSrcSize, effSrcW, effSrcH);
+            GLES20.glUniform2f(uniformSrcSize, w, h);
             GLES20.glUniform2f(uniformDstSize, w, h);
 
             GLES20.glEnableVertexAttribArray(attribPos);
