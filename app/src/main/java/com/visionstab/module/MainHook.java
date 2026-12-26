@@ -5,6 +5,7 @@ import android.hardware.camera2.params.SessionConfiguration;
 import android.graphics.ImageFormat;
 import android.graphics.SurfaceTexture;
 import android.media.ImageReader;
+import android.media.MediaCodec;
 import android.media.MediaRecorder;
 import android.view.Surface;
 
@@ -48,6 +49,8 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Set<Surface> passthrough =
             Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
+    private final Map<Surface, Integer> surfaceFormatCache =
+            Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, int[]> surfaceSizes =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<SurfaceTexture, Surface> textureToSurface =
@@ -71,7 +74,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     if (param.args.length > 0 && param.args[0] instanceof Surface) {
-                        param.args[0] = proxyFor((Surface) param.args[0]);
+                        try {
+                            param.args[0] = proxyFor((Surface) param.args[0]);
+                        } catch (Throwable t) {
+                            log("builder hook proxy failed, keeping original: " + t);
+                        }
                     }
                 }
             };
@@ -139,11 +146,31 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (result instanceof Surface && sz != null) {
                         surfaceSizes.put((Surface) result, sz);
                     }
+                    if (result instanceof Surface) {
+                        passthrough.add((Surface) result);
+                        log("encoder surface (MediaRecorder) marked passthrough");
+                    }
                 }
             });
             log("recorder size tracking installed");
         } catch (Throwable t) {
             log("recorder size tracking failed: " + t);
+        }
+        try {
+            Class<?> codecCls = XposedHelpers.findClass("android.media.MediaCodec", cl);
+            XposedBridge.hookAllMethods(codecCls, "createInputSurface", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object result = param.getResult();
+                    if (result instanceof Surface) {
+                        passthrough.add((Surface) result);
+                        log("encoder surface (MediaCodec) marked passthrough");
+                    }
+                }
+            });
+            log("MediaCodec encoder passthrough installed");
+        } catch (Throwable t) {
+            log("MediaCodec hook failed: " + t);
         }
         try {
             Class<?> readerCls = XposedHelpers.findClass("android.media.ImageReader", cl);
@@ -160,7 +187,8 @@ public class MainHook implements IXposedHookLoadPackage {
                             passthrough.add((Surface) s);
                             log("ImageReader surface marked passthrough");
                         }
-                    } catch (Throwable ignored) {
+                    } catch (Throwable t) {
+                        log("ImageReader mark failed: " + t);
                     }
                 }
             });
@@ -258,6 +286,19 @@ public class MainHook implements IXposedHookLoadPackage {
         if (s != null) l.add(s);
         return l;
     }
+    private int querySurfaceFormat(Surface surface) {
+        Integer cached = surfaceFormatCache.get(surface);
+        if (cached != null) return cached;
+        int format = -1;
+        try {
+            Class<?> su = Class.forName("android.hardware.camera2.utils.SurfaceUtils");
+            Object v = su.getMethod("getSurfaceFormat", Surface.class).invoke(null, surface);
+            if (v instanceof Integer) format = (Integer) v;
+        } catch (Throwable ignored) {
+        }
+        surfaceFormatCache.put(surface, format);
+        return format;
+    }
     private int ocWidth(OutputConfiguration oc) {
         try {
             Field f = oc.getClass().getDeclaredField("mConfiguredSize");
@@ -316,10 +357,6 @@ public class MainHook implements IXposedHookLoadPackage {
             h = sz[1];
         }
         if (w <= 0 || h <= 0) {
-            w = widthHint;
-            h = heightHint;
-        }
-        if (w <= 0 || h <= 0) {
             try {
                 Class<?> su = Class.forName("android.hardware.camera2.utils.SurfaceUtils");
                 Object szObj = su.getMethod("getDefaultBufferSize", Surface.class)
@@ -330,6 +367,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             } catch (Throwable ignored) {
             }
+        }
+        if (w <= 0 || h <= 0) {
+            w = widthHint;
+            h = heightHint;
         }
         log("applySize " + w + "x" + h + " hint=" + widthHint + "x" + heightHint
                 + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none"));
@@ -345,6 +386,13 @@ public class MainHook implements IXposedHookLoadPackage {
         if (original == null || !original.isValid()) return original;
         synchronized (passthrough) {
             if (passthrough.contains(original)) return original;
+        }
+        int surfaceFormat = querySurfaceFormat(original);
+        if (surfaceFormat == ImageFormat.JPEG || surfaceFormat == ImageFormat.YUV_420_888
+                || surfaceFormat == 842094169 || surfaceFormat == 37 || surfaceFormat == 38) {
+            passthrough.add(original);
+            log("passthrough stream surfaceFormat=" + surfaceFormat);
+            return original;
         }
         synchronized (origToProxy) {
             Surface existing = origToProxy.get(original);

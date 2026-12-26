@@ -62,6 +62,8 @@ public class GlProxyRenderer {
     private int uniformZoomInv;
     private int uniformShift;
     private int uniformSampler;
+    private int uniformSrcSize;
+    private int uniformDstSize;
     private FloatBuffer quadBuffer;
 
     public GlProxyRenderer() {
@@ -139,22 +141,34 @@ public class GlProxyRenderer {
         if (p.failed || initFailed) return;
         try {
             p.surfaceTexture.updateTexImage();
-            p.surfaceTexture.getTransformMatrix(p.matrix);
+            float[] origMatrix = new float[16];
+            p.surfaceTexture.getTransformMatrix(origMatrix);
+            java.util.Arrays.fill(p.matrix, 0f);
+            p.matrix[0] = 1f;
+            p.matrix[5] = origMatrix[5] < 0 ? -1f : 1f;
+            p.matrix[10] = 1f;
+            p.matrix[15] = 1f;
+            if (p.matrix[5] < 0) p.matrix[13] = 1f;
+            float srcW = 0f;
+            float srcH = 0f;
+            Object bsObj = null;
+            try {
+                bsObj = p.surfaceTexture.getClass().getMethod("getBufferSize").invoke(p.surfaceTexture);
+                if (bsObj != null) {
+                    Object wv = bsObj.getClass().getMethod("getWidth").invoke(bsObj);
+                    Object hv = bsObj.getClass().getMethod("getHeight").invoke(bsObj);
+                    if (wv instanceof Integer) srcW = ((Integer) wv).floatValue();
+                    if (hv instanceof Integer) srcH = ((Integer) hv).floatValue();
+                }
+            } catch (Throwable ignored) {
+            }
             if (!p.loggedGeom) {
                 p.loggedGeom = true;
-                try {
-                    Object bs = p.surfaceTexture.getClass().getMethod("getBufferSize").invoke(p.surfaceTexture);
-                    log("geom srcBuffer=" + bs
-                            + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
-                            + p.matrix[4] + "," + p.matrix[5] + ","
-                            + p.matrix[12] + "," + p.matrix[13] + "]");
-                } catch (Throwable t) {
-                    log("geom srcBuffer=unavailable matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
-                            + p.matrix[4] + "," + p.matrix[5] + ","
-                            + p.matrix[12] + "," + p.matrix[13] + "]");
-                }
+                log("geom srcBuffer=" + bsObj
+                        + " origMatrix=[" + origMatrix[0] + "," + origMatrix[1] + ","
+                        + origMatrix[4] + "," + origMatrix[5] + ","
+                        + origMatrix[12] + "," + origMatrix[13] + "]");
             }
-
             if (p.eglSurface == null) {
                 EGLSurface surf = EGL14.eglCreateWindowSurface(display, config, p.target,
                         new int[]{EGL14.EGL_NONE}, 0);
@@ -190,6 +204,10 @@ public class GlProxyRenderer {
             GLES20.glUniformMatrix4fv(uniformTexMatrix, 1, false, p.matrix, 0);
             GLES20.glUniform1f(uniformZoomInv, 1.0f / ZOOM);
             GLES20.glUniform2f(uniformShift, p.shiftX, p.shiftY);
+            float effSrcW = srcW > 0 ? srcW : w;
+            float effSrcH = srcH > 0 ? srcH : h;
+            GLES20.glUniform2f(uniformSrcSize, effSrcW, effSrcH);
+            GLES20.glUniform2f(uniformDstSize, w, h);
 
             GLES20.glEnableVertexAttribArray(attribPos);
             GLES20.glVertexAttribPointer(attribPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer);
@@ -270,14 +288,19 @@ public class GlProxyRenderer {
                 "uniform mat4 uTexMatrix;\n" +
                 "uniform float uZoomInv;\n" +
                 "uniform vec2 uShift;\n" +
+                "uniform vec2 uSrcSize;\n" +
+                "uniform vec2 uDstSize;\n" +
                 "void main() {\n" +
-                "  vec2 uv = (vUv - 0.5) * uZoomInv + 0.5 + uShift;\n" +
+                "  vec2 uv = vUv;\n" +
+                "  float srcAsp = uSrcSize.x / uSrcSize.y;\n" +
+                "  float dstAsp = uDstSize.x / uDstSize.y;\n" +
+                "  if (srcAsp > dstAsp) { uv.x = (uv.x - 0.5) * (dstAsp / srcAsp) + 0.5; }\n" +
+                "  else { uv.y = (uv.y - 0.5) * (srcAsp / dstAsp) + 0.5; }\n" +
+                "  uv = (uv - 0.5) * uZoomInv + 0.5 + uShift;\n" +
                 "  uv = clamp(uv, 0.001, 0.999);\n" +
+                "  vec4 tc = uTexMatrix * vec4(uv, 0.0, 1.0);\n" +
                 "  gl_FragColor = texture2D(uSampler, tc.xy);\n" +
                 "}\n";
-        fragmentShader = fragmentShader.replace("gl_FragColor = texture2D(uSampler, tc.xy);",
-                "vec4 tc2 = uTexMatrix * vec4(uv, 0.0, 1.0);\n  gl_FragColor = texture2D(uSampler, tc2.xy);");
-
         int vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader);
         int fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShader);
         program = GLES20.glCreateProgram();
@@ -296,6 +319,8 @@ public class GlProxyRenderer {
         uniformZoomInv = GLES20.glGetUniformLocation(program, "uZoomInv");
         uniformShift = GLES20.glGetUniformLocation(program, "uShift");
         uniformSampler = GLES20.glGetUniformLocation(program, "uSampler");
+        uniformSrcSize = GLES20.glGetUniformLocation(program, "uSrcSize");
+        uniformDstSize = GLES20.glGetUniformLocation(program, "uDstSize");
     }
 
     private int compileShader(int type, String source) {
