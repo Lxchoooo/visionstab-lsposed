@@ -3,7 +3,9 @@ package com.visionstab.module;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.graphics.ImageFormat;
+import android.graphics.SurfaceTexture;
 import android.media.ImageReader;
+import android.media.MediaRecorder;
 import android.view.Surface;
 
 import java.lang.reflect.Field;
@@ -42,8 +44,16 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, Surface> proxyToOrig =
             Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<Surface, GlProxyRenderer.Proxy> origProxyObj =
+            Collections.synchronizedMap(new IdentityHashMap<>());
     private final Set<Surface> passthrough =
             Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
+    private final Map<Surface, int[]> surfaceSizes =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<SurfaceTexture, Surface> textureToSurface =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<Object, int[]> recorderSizes =
+            Collections.synchronizedMap(new IdentityHashMap<>());
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -72,6 +82,69 @@ public class MainHook implements IXposedHookLoadPackage {
             log("builder hook failed: " + t);
         }
 
+        try {
+            Class<?> stCls = XposedHelpers.findClass("android.graphics.SurfaceTexture", cl);
+            XposedBridge.hookAllMethods(stCls, "setDefaultBufferSize", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Surface s = textureToSurface.get((SurfaceTexture) param.thisObject);
+                    if (s != null && param.args.length >= 2
+                            && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
+                        surfaceSizes.put(s, new int[]{(Integer) param.args[0], (Integer) param.args[1]});
+                    }
+                }
+            });
+            XposedBridge.hookAllConstructors(Surface.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length >= 1 && param.args[0] instanceof SurfaceTexture) {
+                        SurfaceTexture tex = (SurfaceTexture) param.args[0];
+                        Surface surf = (Surface) param.thisObject;
+                        textureToSurface.put(tex, surf);
+                        try {
+                            Field wf = SurfaceTexture.class.getDeclaredField("mDefaultWidth");
+                            Field hf = SurfaceTexture.class.getDeclaredField("mDefaultHeight");
+                            wf.setAccessible(true);
+                            hf.setAccessible(true);
+                            int w = wf.getInt(tex);
+                            int h = hf.getInt(tex);
+                            if (w > 0 && h > 0) surfaceSizes.put(surf, new int[]{w, h});
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            });
+            log("surface size tracking installed");
+        } catch (Throwable t) {
+            log("surface size tracking failed: " + t);
+        }
+
+        try {
+            Class<?> recCls = XposedHelpers.findClass("android.media.MediaRecorder", cl);
+            XposedBridge.hookAllMethods(recCls, "setVideoSize", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length >= 2
+                            && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
+                        recorderSizes.put(param.thisObject,
+                                new int[]{(Integer) param.args[0], (Integer) param.args[1]});
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(recCls, "getSurface", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object result = param.getResult();
+                    int[] sz = recorderSizes.get(param.thisObject);
+                    if (result instanceof Surface && sz != null) {
+                        surfaceSizes.put((Surface) result, sz);
+                    }
+                }
+            });
+            log("recorder size tracking installed");
+        } catch (Throwable t) {
+            log("recorder size tracking failed: " + t);
+        }
         try {
             Class<?> readerCls = XposedHelpers.findClass("android.media.ImageReader", cl);
             XposedBridge.hookAllMethods(readerCls, "newInstance", new XC_MethodHook() {
@@ -159,7 +232,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     passthrough.add(orig);
                     surfaces.set(i, orig);
                 } else {
-                    surfaces.set(i, proxyFor(orig));
+                    surfaces.set(i, proxyFor(orig, oc.getWidth(), oc.getHeight()));
                 }
             }
             if (passthroughFormat) log("passthrough stream format=" + format);
@@ -210,13 +283,40 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private Surface proxyFor(Surface original) {
+        return proxyFor(original, 0, 0);
+    }
+
+    private void applySize(GlProxyRenderer.Proxy proxy, Surface original, int widthHint, int heightHint) {
+        int w = widthHint;
+        int h = heightHint;
+        if (w <= 0 || h <= 0) {
+            int[] sz = surfaceSizes.get(original);
+            if (sz != null) {
+                w = sz[0];
+                h = sz[1];
+            }
+        }
+        if (w > 0 && h > 0 && proxy.surfaceTexture != null) {
+            try {
+                proxy.surfaceTexture.setDefaultBufferSize(w, h);
+            } catch (Throwable t) {
+                log("setDefaultBufferSize failed: " + t);
+            }
+        }
+    }
+
+    private Surface proxyFor(Surface original, int widthHint, int heightHint) {
         if (original == null || !original.isValid()) return original;
         synchronized (passthrough) {
             if (passthrough.contains(original)) return original;
         }
         synchronized (origToProxy) {
             Surface existing = origToProxy.get(original);
-            if (existing != null) return existing;
+            if (existing != null) {
+                GlProxyRenderer.Proxy existingProxy = origProxyObj.get(original);
+                if (existingProxy != null) applySize(existingProxy, original, widthHint, heightHint);
+                return existing;
+            }
         }
         if (renderer == null) {
             renderer = new GlProxyRenderer();
@@ -226,14 +326,15 @@ public class MainHook implements IXposedHookLoadPackage {
             log("could not create proxy, passing through");
             return original;
         }
+        applySize(proxy, original, widthHint, heightHint);
         synchronized (origToProxy) {
             origToProxy.put(original, proxy.surface);
             proxyToOrig.put(proxy.surface, original);
+            origProxyObj.put(original, proxy);
         }
         log("proxy created for target surface");
         return proxy.surface;
     }
-
     private void log(String msg) {
         XposedBridge.log(TAG + ": " + msg);
     }
