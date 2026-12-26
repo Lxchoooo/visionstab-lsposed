@@ -452,9 +452,10 @@ public class GlProxyRenderer {
                 "  float dstAsp = uDstSize.x / uDstSize.y;\n" +
                 "  if (srcAsp > dstAsp) { uv.x = (uv.x - 0.5) * (dstAsp / srcAsp) + 0.5; }\n" +
                 "  else { uv.y = (uv.y - 0.5) * (srcAsp / dstAsp) + 0.5; }\n" +
-                "  uv = (uv - 0.5) * uZoomInv + 0.5 + uShift;\n" +
+                "  uv = (uv - 0.5) * uZoomInv + 0.5;\n" +
                 "  uv = clamp(uv, 0.001, 0.999);\n" +
                 "  vec4 tc = uTexMatrix * vec4(uv, 0.0, 1.0);\n" +
+                "  tc.xy += uShift;\n" +
                 "  gl_FragColor = texture2D(uSampler, tc.xy);\n" +
                 "}\n";
         int vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader);

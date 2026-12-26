@@ -1,14 +1,39 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="xposed_scope">
+        <item>com.android.camera2</item>
+        <item>org.lineageos.aperture</item>
+        <item>net.sourceforge.opencamera</item>
+        <item>org.fossify.camera</item>
         <item>com.motorola.camera2</item>
+        <item>com.google.android.GoogleCamera</item>
+        <item>com.sec.android.app.camera</item>
+        <item>com.miui.camera</item>
+        <item>com.oppo.camera</item>
+        <item>com.coloros.camera</item>
+        <item>com.vivo.camera</item>
+        <item>com.oneplus.camera</item>
+        <item>com.huawei.camera</item>
+        <item>com.hihonor.camera</item>
+        <item>com.sonyericsson.android.camera</item>
+        <item>com.asus.camera</item>
+        <item>com.hmdglobal.camera2</item>
         <item>com.whatsapp</item>
         <item>com.instagram.android</item>
         <item>com.zhiliaoapp.musically</item>
-        <item>net.sourceforge.opencamera</item>
-        <item>org.fossify.camera</item>
-        <item>org.lineageos.aperture</item>
-        <item>com.google.android.GoogleCamera</item>
+        <item>com.snapchat.android</item>
+        <item>org.thoughtcrime.securesms</item>
+        <item>org.telegram.messenger</item>
+        <item>com.viber.voip</item>
+        <item>jp.naver.line.android</item>
+        <item>com.kakao.talk</item>
+        <item>com.facebook.orca</item>
+        <item>us.zoom.vt</item>
+        <item>com.microsoft.teams</item>
+        <item>com.microsoft.skype</item>
+        <item>com.google.android.apps.meetings</item>
+        <item>com.cisco.webex.meetings</item>
+        <item>com.discord</item>
     </string-array>
     <string name="app_name">VisionStab</string>
 </resources>

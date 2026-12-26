@@ -5,7 +5,7 @@ public class MotionTracker {
     static final int W = 256;
     static final int H = 144;
     private static final int BLOCK = 16;
-    private static final int SEARCH = 7;
+    private static final int SEARCH = 10;
     private static final int STEP = 32;
     private static final float MAX_SHIFT = 0.06f;
     private static final float CUTOFF_HZ = 0.6f;
@@ -77,7 +77,9 @@ public class MotionTracker {
         posX += dxPix / W;
         posY += dyPix / H;
 
-        float alpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * CUTOFF_HZ * dt));
+        float speed = (float) Math.hypot(dxPix / W, dyPix / H) / dt;
+        float cutoff = CUTOFF_HZ + 3f * Math.min(1f, speed * 1.5f);
+        float alpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * cutoff * dt));
         if (alpha < 0.02f) alpha = 0.02f;
         if (alpha > 0.6f) alpha = 0.6f;
         smoothX += alpha * (posX - smoothX);

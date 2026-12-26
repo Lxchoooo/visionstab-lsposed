@@ -67,7 +67,8 @@ public class MainHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        if (!TARGETS.contains(lpparam.packageName)) {
+        if ("android".equals(lpparam.packageName)
+                || "com.visionstab.module".equals(lpparam.packageName)) {
             return;
         }
         currentPackage = lpparam.packageName;
@@ -155,8 +156,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         surfaceSizes.put((Surface) result, sz);
                     }
                     if (result instanceof Surface) {
-                        passthrough.add((Surface) result);
-                        log("encoder surface (MediaRecorder) marked passthrough");
+                        log("encoder surface (MediaRecorder) created");
                     }
                 }
             });
@@ -171,12 +171,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     Object result = param.getResult();
                     if (result instanceof Surface) {
-                        passthrough.add((Surface) result);
-                        log("encoder surface (MediaCodec) marked passthrough");
+                        log("encoder surface (MediaCodec) created");
                     }
                 }
             });
-            log("MediaCodec encoder passthrough installed");
+            log("MediaCodec encoder hook installed");
         } catch (Throwable t) {
             log("MediaCodec hook failed: " + t);
         }
@@ -471,11 +470,7 @@ public class MainHook implements IXposedHookLoadPackage {
             log("passthrough stream surfaceFormat=" + surfaceFormat);
             return original;
         }
-        if (queryIsHwVideoEncoder(original)) {
-            passthrough.add(original);
-            log("passthrough stream hwVideoEncoder surfaceFormat=" + surfaceFormat);
-            return original;
-        }
+        boolean encoder = queryIsHwVideoEncoder(original);
         log("stream classify preview=" + queryIsSurfaceForPreview(original)
                 + " stBacked=" + isSurfaceTextureBacked(original)
                 + " surfaceFormat=" + surfaceFormat);
@@ -496,7 +491,8 @@ public class MainHook implements IXposedHookLoadPackage {
             trackingClaimed = true;
             claimTracking = true;
         }
-        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, !tikTok, claimTracking);
+        boolean fullMatrix = !tikTok && !encoder;
+        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, fullMatrix, claimTracking);
         if (proxy == null) {
             log("could not create proxy, passing through");
             return original;
