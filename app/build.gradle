@@ -14,12 +14,22 @@ android {
         versionName "0.1.0"
     }
 
+    signingConfigs {
+        debug {
+            storeFile file("$rootDir/debug.keystore")
+            storePassword "android"
+            keyAlias "AndroidDebugKey"
+            keyPassword "android"
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
         }
         debug {
             minifyEnabled false
+            signingConfig signingConfigs.debug
         }
     }
 

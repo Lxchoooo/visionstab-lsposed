@@ -37,21 +37,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p ~/.android
-          if gh release download signing-key -R ${{ github.repository }} -p debug.keystore -D ~/.android --clobber; then
+          if gh release download signing-key -R ${{ github.repository }} -p debug.keystore -D . --clobber; then
             echo "Restored fixed signing key from release asset"
           else
-            keytool -genkeypair -v -keystore ~/.android/debug.keystore -alias AndroidDebugKey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+            keytool -genkeypair -v -keystore debug.keystore -alias AndroidDebugKey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
             echo "Generated new signing key, saving it to the signing-key release"
-            gh release create signing-key ~/.android/debug.keystore#keystore.jks -R ${{ github.repository }} --title "Signing key (temporary)" --notes "Temporary fixed debug signing key for VisionStab CI builds. Anyone can download it; do not use for production signing." --prerelease || echo "WARNING: could not save signing key release; signature will change next run"
+            gh release create signing-key debug.keystore -R ${{ github.repository }} --title "Signing key (temporary)" --notes "Temporary fixed debug signing key for VisionStab CI builds. Anyone can download it; do not use for production signing." --prerelease || echo "WARNING: could not save signing key release; signature will change next run"
           fi
           echo "Keystore after restore/generate:"
-          ls -l ~/.android/debug.keystore
-          sha256sum ~/.android/debug.keystore
-          keytool -list -keystore ~/.android/debug.keystore -storepass android 2>/dev/null | grep -i SHA256 || true
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+          ls -l debug.keystore
+          sha256sum debug.keystore
+          keytool -list -keystore debug.keystore -storepass android 2>/dev/null | grep -i SHA256 || true
 
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --no-build-cache
       - name: Publish preview release
         uses: softprops/action-gh-release@v2
         with:
