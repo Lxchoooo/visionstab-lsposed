@@ -166,12 +166,12 @@ public class OfflineStabilizer {
                 compR[i] = clamp(smA[i] - posA[i], MAX_ROT);
                 float need = Math.max(Math.max(Math.abs(compX[i]), Math.abs(compY[i])),
                         Math.abs(compR[i]) * 0.7f);
-                zoomRaw[i] = clamp(1f - 2f * need * 1.2f, 0.80f, 0.97f);
+                zoomRaw[i] = clampRange(1f - 2f * need * 1.2f, 0.80f, 0.97f);
             }
             float[] zoomSm = gaussianSmooth(zoomRaw, Math.max(2.0, fps * 0.5));
             final float[] zoomInv = new float[frameCount];
             for (int i = 0; i < frameCount; i++) {
-                zoomInv[i] = clamp(zoomSm[i], 0.80f, 0.98f);
+                zoomInv[i] = clampRange(zoomSm[i], 0.80f, 0.98f);
             }
 
             // ================= Pass 2: render + encode =================
@@ -247,7 +247,14 @@ public class OfflineStabilizer {
             st2.release();
             st2 = null;
 
-            encoder.signalEndOfStream();
+            try {
+                int eosIdx = encoder.dequeueInputBuffer(10000);
+                if (eosIdx >= 0) {
+                    encoder.queueInputBuffer(eosIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "encoder EOS signal failed: " + t);
+            }
             pump.pumpUntilEos();
             muxerStarted = pump.started;
             pump.drainAudio(Long.MAX_VALUE);
@@ -301,21 +308,35 @@ public class OfflineStabilizer {
     }
 
     private static int readRotation(Context ctx, Uri uri) {
-        android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
+        // MediaMetadataRetriever has no rotation key; ExifInterface
+        // reads ORIENTATION from mp4 files.
         try {
-            retriever.setDataSource(ctx, uri);
-            String rot = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ROTATION);
-            return rot != null ? Integer.parseInt(rot) : 0;
+            java.io.InputStream in = ctx.getContentResolver().openInputStream(uri);
+            if (in == null) return 0;
+            android.media.ExifInterface exif = new android.media.ExifInterface(in);
+            int orientation = exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL);
+            in.close();
+            switch (orientation) {
+                case android.media.ExifInterface.ORIENTATION_ROTATE_90: return 90;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_180: return 180;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_270: return 270;
+                default: return 0;
+            }
         } catch (Throwable t) {
             return 0;
-        } finally {
-            retriever.release();
         }
     }
 
     private static float clamp(float v, float max) {
         if (v > max) return max;
         if (v < -max) return -max;
+        return v;
+    }
+
+    private static float clampRange(float v, float min, float max) {
+        if (v < min) return min;
+        if (v > max) return max;
         return v;
     }
 
@@ -460,8 +481,12 @@ public class OfflineStabilizer {
         }
 
         void pumpUntilEos() {
-            while (!eos) {
+            long deadline = System.currentTimeMillis() + 15000;
+            while (!eos && System.currentTimeMillis() < deadline) {
                 pump(true);
+            }
+            if (!eos) {
+                Log.w(TAG, "encoder EOS timeout, flushing what we have");
             }
         }
 
@@ -475,7 +500,11 @@ public class OfflineStabilizer {
                 if (size < 0) return;
                 int flags = (audioExtractor.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                         ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                MediaCodec.BufferInfo audioInfo = new MediaCodec.BufferInfo(0, size, sampleTime, flags);
+                MediaCodec.BufferInfo audioInfo = new MediaCodec.BufferInfo();
+                audioInfo.offset = 0;
+                audioInfo.size = size;
+                audioInfo.presentationTimeUs = sampleTime;
+                audioInfo.flags = flags;
                 try {
                     muxer.writeSampleData(audioTrack, audioBuffer, audioInfo);
                 } catch (Throwable t) {

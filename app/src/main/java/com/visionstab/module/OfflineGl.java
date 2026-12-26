@@ -54,7 +54,7 @@ class OfflineGl {
                 0x3142, 1, // EGL_RECORDABLE_ANDROID
                 EGL14.EGL_NONE
         };
-        EGL14.EGLConfig[] configs = new EGL14.EGLConfig[1];
+        EGLConfig[] configs = new EGLConfig[1];
         int[] numConfigs = new int[1];
         if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0)
                 || numConfigs[0] < 1) {
