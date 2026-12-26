@@ -232,7 +232,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     passthrough.add(orig);
                     surfaces.set(i, orig);
                 } else {
-                    surfaces.set(i, proxyFor(orig, oc.getWidth(), oc.getHeight()));
+                    surfaces.set(i, proxyFor(orig, ocWidth(oc), ocHeight(oc)));
                 }
             }
             if (passthroughFormat) log("passthrough stream format=" + format);
@@ -257,6 +257,27 @@ public class MainHook implements IXposedHookLoadPackage {
         Surface s = oc.getSurface();
         if (s != null) l.add(s);
         return l;
+    }
+    private int ocWidth(OutputConfiguration oc) {
+        try {
+            Field f = oc.getClass().getDeclaredField("mConfiguredSize");
+            f.setAccessible(true);
+            Object v = f.get(oc);
+            if (v instanceof android.util.Size) return ((android.util.Size) v).getWidth();
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private int ocHeight(OutputConfiguration oc) {
+        try {
+            Field f = oc.getClass().getDeclaredField("mConfiguredSize");
+            f.setAccessible(true);
+            Object v = f.get(oc);
+            if (v instanceof android.util.Size) return ((android.util.Size) v).getHeight();
+        } catch (Throwable ignored) {
+        }
+        return 0;
     }
     private int queryFormat(OutputConfiguration oc) {
         for (String name : new String[]{"getFormat", "getSurfaceFormat"}) {
