@@ -38,8 +38,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p ~/.android
-          if gh release download signing-key -R ${{ github.repository }} -p keystore.jks -D ~/.android --clobber; then
-            mv ~/.android/keystore.jks ~/.android/debug.keystore
+          if gh release download signing-key -R ${{ github.repository }} -p debug.keystore -D ~/.android --clobber; then
             echo "Restored fixed signing key from release asset"
           else
             keytool -genkeypair -v -keystore ~/.android/debug.keystore -alias AndroidDebugKey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
