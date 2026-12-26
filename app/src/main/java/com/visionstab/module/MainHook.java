@@ -3,6 +3,7 @@ package com.visionstab.module;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.graphics.ImageFormat;
+import android.media.ImageReader;
 import android.view.Surface;
 
 import java.lang.reflect.Field;
@@ -72,11 +73,35 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         try {
+            Class<?> readerCls = XposedHelpers.findClass("android.media.ImageReader", cl);
+            XposedBridge.hookAllMethods(readerCls, "newInstance", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object reader = param.getResult();
+                    if (reader == null) return;
+                    try {
+                        Field f = reader.getClass().getDeclaredField("mSurface");
+                        f.setAccessible(true);
+                        Object s = f.get(reader);
+                        if (s instanceof Surface) {
+                            passthrough.add((Surface) s);
+                            log("ImageReader surface marked passthrough");
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            log("ImageReader hook installed");
+        } catch (Throwable t) {
+            log("ImageReader hook failed: " + t);
+        }
+        try {
             Class<?> implCls = XposedHelpers.findClass(
                     "android.hardware.camera2.impl.CameraDeviceImpl", cl);
             XC_MethodHook sessionHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    log("session hook: " + param.method.getName());
                     for (Object arg : param.args) {
                         processSessionArg(arg);
                     }
@@ -84,6 +109,7 @@ public class MainHook implements IXposedHookLoadPackage {
             };
             XposedBridge.hookAllMethods(implCls, "createCaptureSession", sessionHook);
             XposedBridge.hookAllMethods(implCls, "createCaptureSessionByOutputConfigurations", sessionHook);
+            XposedBridge.hookAllMethods(implCls, "createCustomCaptureSession", sessionHook);
             log("session hooks installed");
         } catch (Throwable t) {
             log("session hook failed: " + t);
