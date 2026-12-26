@@ -319,6 +319,18 @@ public class MainHook implements IXposedHookLoadPackage {
             w = widthHint;
             h = heightHint;
         }
+        if (w <= 0 || h <= 0) {
+            try {
+                Class<?> su = Class.forName("android.hardware.camera2.utils.SurfaceUtils");
+                Object szObj = su.getMethod("getDefaultBufferSize", Surface.class)
+                        .invoke(null, original);
+                if (szObj instanceof android.util.Size) {
+                    w = ((android.util.Size) szObj).getWidth();
+                    h = ((android.util.Size) szObj).getHeight();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         log("applySize " + w + "x" + h + " hint=" + widthHint + "x" + heightHint
                 + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none"));
         if (w > 0 && h > 0 && proxy.surfaceTexture != null) {

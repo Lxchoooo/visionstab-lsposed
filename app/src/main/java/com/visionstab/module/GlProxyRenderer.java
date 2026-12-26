@@ -148,7 +148,10 @@ public class GlProxyRenderer {
                             + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
                             + p.matrix[4] + "," + p.matrix[5] + ","
                             + p.matrix[12] + "," + p.matrix[13] + "]");
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    log("geom srcBuffer=unavailable matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
+                            + p.matrix[4] + "," + p.matrix[5] + ","
+                            + p.matrix[12] + "," + p.matrix[13] + "]");
                 }
             }
 
