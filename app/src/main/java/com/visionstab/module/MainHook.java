@@ -42,6 +42,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private GlProxyRenderer renderer;
     private String currentPackage = "";
+    private boolean trackingClaimed;
     private final Map<Surface, Surface> origToProxy =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, Surface> proxyToOrig =
@@ -490,7 +491,12 @@ public class MainHook implements IXposedHookLoadPackage {
             renderer = new GlProxyRenderer();
         }
         boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
-        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, !tikTok);
+        boolean claimTracking = false;
+        if (!trackingClaimed && (tikTok || queryIsSurfaceForPreview(original))) {
+            trackingClaimed = true;
+            claimTracking = true;
+        }
+        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, !tikTok, claimTracking);
         if (proxy == null) {
             log("could not create proxy, passing through");
             return original;

@@ -8,13 +8,17 @@ public class MotionTracker {
     private static final int SEARCH = 7;
     private static final int STEP = 32;
     private static final float MAX_SHIFT = 0.06f;
-    private static final float CUTOFF_HZ = 0.8f;
+    private static final float CUTOFF_HZ = 0.6f;
+    private static final float DEADBAND = 0.0025f;
+    private static final float MAX_SAD_PER_PIXEL = 22f;
 
     private byte[] prev;
     private float posX;
     private float posY;
     private float smoothX;
     private float smoothY;
+    private float lastShiftX;
+    private float lastShiftY;
     private long lastNanos;
 
     public synchronized float[] process(byte[] gray, long timestampNanos) {
@@ -32,34 +36,40 @@ public class MotionTracker {
 
         float[] dxs = new float[64];
         float[] dys = new float[64];
+        float[] sads = new float[64];
         int count = 0;
 
         for (int cy = 24; cy + BLOCK / 2 + SEARCH < H - 8 && count < dxs.length; cy += STEP) {
             for (int cx = 24; cx + BLOCK / 2 + SEARCH < W - 8 && count < dxs.length; cx += STEP) {
-                int[] motion = blockMatch(prev, gray, cx - BLOCK / 2, cy - BLOCK / 2);
+                float[] motion = blockMatch(prev, gray, cx - BLOCK / 2, cy - BLOCK / 2);
                 if (motion != null) {
                     dxs[count] = motion[0];
                     dys[count] = motion[1];
+                    sads[count] = motion[2];
                     count++;
                 }
             }
         }
         prev = gray;
-        if (count < 8) return null;
+        if (count < 8) return decay();
 
         float medX = median(dxs, count);
         float medY = median(dys, count);
 
-        double sumX = 0, sumY = 0;
+        double sumX = 0, sumY = 0, sumSad = 0;
         int inliers = 0;
         for (int i = 0; i < count; i++) {
             if (Math.abs(dxs[i] - medX) <= 2f && Math.abs(dys[i] - medY) <= 2f) {
                 sumX += dxs[i];
                 sumY += dys[i];
+                sumSad += sads[i];
                 inliers++;
             }
         }
-        if (inliers < 6) return null;
+        if (inliers < 6) return decay();
+
+        float meanSadPerPixel = (float) (sumSad / inliers / (BLOCK * BLOCK));
+        if (meanSadPerPixel > MAX_SAD_PER_PIXEL) return decay();
 
         float dxPix = (float) (sumX / inliers);
         float dyPix = (float) (sumY / inliers);
@@ -73,9 +83,21 @@ public class MotionTracker {
         smoothX += alpha * (posX - smoothX);
         smoothY += alpha * (posY - smoothY);
 
-        float shiftX = clamp(smoothX - posX);
-        float shiftY = clamp(posY - smoothY);
+        float shiftX = clamp(posX - smoothX);
+        float shiftY = clamp(smoothY - posY);
+        if (Math.abs(shiftX) < DEADBAND) shiftX = 0f;
+        if (Math.abs(shiftY) < DEADBAND) shiftY = 0f;
+        lastShiftX = shiftX;
+        lastShiftY = shiftY;
         return new float[]{shiftX, shiftY};
+    }
+
+    private float[] decay() {
+        lastShiftX *= 0.85f;
+        lastShiftY *= 0.85f;
+        if (Math.abs(lastShiftX) < 0.001f) lastShiftX = 0f;
+        if (Math.abs(lastShiftY) < 0.001f) lastShiftY = 0f;
+        return new float[]{lastShiftX, lastShiftY};
     }
 
     private static float clamp(float v) {
@@ -91,7 +113,7 @@ public class MotionTracker {
         return copy[count / 2];
     }
 
-    private int[] blockMatch(byte[] prevImg, byte[] currImg, int ox, int oy) {
+    private float[] blockMatch(byte[] prevImg, byte[] currImg, int ox, int oy) {
         int bestSad = Integer.MAX_VALUE;
         int bestDx = 0;
         int bestDy = 0;
@@ -106,7 +128,23 @@ public class MotionTracker {
             }
         }
         if (bestSad == Integer.MAX_VALUE) return null;
-        return new int[]{bestDx, bestDy};
+        float fx = subpixel(prevImg, currImg, ox, oy, bestDx, bestDy, bestSad, true);
+        float fy = subpixel(prevImg, currImg, ox, oy, bestDx, bestDy, bestSad, false);
+        return new float[]{bestDx + fx, bestDy + fy, bestSad / (float) (BLOCK * BLOCK)};
+    }
+
+    private float subpixel(byte[] prevImg, byte[] currImg, int ox, int oy,
+                           int dx, int dy, int bestSad, boolean xAxis) {
+        int sadMinus = sad(prevImg, currImg, ox, oy,
+                ox + dx + (xAxis ? -1 : 0), oy + dy + (xAxis ? 0 : -1), Integer.MAX_VALUE);
+        int sadPlus = sad(prevImg, currImg, ox, oy,
+                ox + dx + (xAxis ? 1 : 0), oy + dy + (xAxis ? 0 : 1), Integer.MAX_VALUE);
+        int denom = sadMinus - 2 * bestSad + sadPlus;
+        if (denom <= 0) return 0f;
+        float offset = 0.5f * (sadMinus - sadPlus) / denom;
+        if (offset > 0.5f) return 0.5f;
+        if (offset < -0.5f) return -0.5f;
+        return offset;
     }
 
     private int sad(byte[] prevImg, byte[] currImg, int prevX, int prevY,

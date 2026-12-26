@@ -105,11 +105,11 @@ public class GlProxyRenderer {
         });
     }
 
-    public Proxy createProxy(final Surface target) {
-        return createProxy(target, true);
+    public Proxy createProxy(final Surface target, final boolean applyFullMatrix) {
+        return createProxy(target, applyFullMatrix, false);
     }
 
-    public Proxy createProxy(final Surface target, final boolean applyFullMatrix) {
+    public Proxy createProxy(final Surface target, final boolean applyFullMatrix, final boolean trackingSource) {
         try {
             if (!initLatch.await(2, TimeUnit.SECONDS) || initFailed) {
                 log("EGL init failed or timed out");
@@ -126,10 +126,7 @@ public class GlProxyRenderer {
                 Proxy p = new Proxy();
                 p.target = target;
                 p.applyFullMatrix = applyFullMatrix;
-                if (!trackingClaimed) {
-                    p.isTrackingSource = true;
-                    trackingClaimed = true;
-                }
+                p.isTrackingSource = trackingSource;
 
                 int[] tex = new int[1];
                 GLES20.glGenTextures(1, tex, 0);
