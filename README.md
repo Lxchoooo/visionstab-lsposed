@@ -1,22 +1,44 @@
 # VisionStab (LSPosed module)
 
-Vision-only video stabilization for Android phones without a gyroscope or electronic stabilization. It estimates camera motion from the image itself and compensates it with a GPU transform, intercepting Camera2 sessions inside each app via LSPosed.
+Vision-only video stabilization for Android phones **without a gyroscope**
+or electronic stabilization. Instead of relying on IMU data, it estimates
+camera motion from the image itself (feature tracking) and compensates it
+with a GPU transform, intercepting Camera2 sessions inside each app via
+LSPosed — so it can apply to WhatsApp, Instagram, TikTok, the stock camera
+or any Camera2/CameraX app.
 
 ## Status
 
-- Offline proof: FFmpeg vidstab two-pass stabilization produced a clean result on a Moto E7 Plus (no gyro hardware).
-- Phase 1 (this code): substitutes Camera2 output surfaces with proxy SurfaceTextures and renders frames to the original surface through EGL/GLES2 with a static center crop. Goal: prove surface interception works in real apps.
-- Phase 2: causal vision tracker + trajectory smoothing fed to the shader.
+- [x] Offline proof: FFmpeg `vidstab` two-pass stabilization produced a
+      clean result on a Moto E7 Plus (no gyro hardware) — see project notes.
+- [x] Phase 1: LSPosed module that substitutes Camera2 output surfaces with
+      proxy `SurfaceTexture`s and renders frames to the app's original
+      surface through EGL/GLES2, applying a static center crop. Proved
+      surface interception works in real apps.
+- [x] Phase 2: causal vision tracker on a 320x180 grayscale readback
+      (coarse-to-fine block matching, weighted least-squares translation +
+      rotation fit with outlier trimming), trajectory smoothing, and
+      per-frame compensation (shift + aspect-correct rotation + dynamic
+      zoom for coverage) fed to the shader on the GL thread with zero
+      frame delay. One tracker per buffer orientation class (landscape /
+      portrait), so preview and encoder streams of the same app are both
+      stabilized. The module UI has an on/off switch backed by shared
+      preferences read through LSPosed `XSharedPreferences`; it applies to
+      camera surfaces created after the change (reopen the camera).
 
 ## Install
 
 1. Install LSPosed (Magisk).
-2. Build or download app-debug.apk and install it.
-3. In LSPosed manager enable VisionStab and select its scope. Force-stop target app after changing scope.
-4. Logs: logcat filter VisionStab (tag Xposed).
+2. Build `app-debug.apk` (GitHub Actions workflow `build.yml` produces it
+   as an artifact) and install it.
+3. In the LSPosed manager, enable VisionStab and select its scope
+   (camera apps). Force-stop the target app after changing scope.
+4. Logs: `adb logcat | grep VisionStab` (tag `Xposed`).
 
-Warning: hooks modify WhatsApp/TikTok/Instagram in memory. Use a test account first; start with the stock camera to validate.
+> Warning: hooks modify WhatsApp/TikTok/Instagram in-memory. Use a test
+> account first if you scope those apps; anti-abuse detection may react.
+> Start with the stock camera / Open Camera to validate.
 
 ## Build
 
-JDK 17 + Android SDK 34. ./gradlew assembleDebug (GitHub Actions workflow builds it as an artifact).
+Requires JDK 17 and Android SDK 34. `./gradlew assembleDebug`
