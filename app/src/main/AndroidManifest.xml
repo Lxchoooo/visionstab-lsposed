@@ -16,6 +16,11 @@
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
+        <!-- Enables LSPosed "new XSharedPreferences" so the on/off switch in
+             MainActivity can be read from hooked camera apps. -->
+        <meta-data
+            android:name="xposedsharedprefs"
+            android:value="true" />
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />

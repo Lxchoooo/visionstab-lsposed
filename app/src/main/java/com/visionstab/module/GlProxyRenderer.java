@@ -12,6 +12,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.view.Surface;
 
+import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -24,9 +25,19 @@ import de.robv.android.xposed.XposedBridge;
  * we render them (with the stabilization transform) into the application's
  * original Surface.
  *
- * Phase 1 transform: static center crop (zoom). Phase 2 will feed real
- * per-frame translation/rotation from the vision tracker via
- * {@link Proxy#shiftX}/{@link Proxy#shiftY}.
+ * All render() and trackFrame() work runs on the single GL thread. On the
+ * proxy selected as tracking source, each frame is downsampled (centre
+ * cropped to 16:9, square pixels) into a 320x180 FBO, read back and given
+ * to MotionTracker on the same thread, so the compensation computed from a
+ * frame is applied to that same frame (no frame delay). Every proxy with
+ * the same buffer orientation applies the shared compensation in its
+ * fragment shader; coverage is guaranteed by a dynamic zoom derived from
+ * the shift and rotation of the current frame.
+ *
+ * Coordinates: the tracker and the shader compensation work in the tracking
+ * buffer's normalised texture coordinates (s right, t down, 0..1 across the
+ * buffer). Rotation is applied with the buffer aspect so it stays a true
+ * image rotation instead of a shear.
  */
 public class GlProxyRenderer {
 
@@ -38,16 +49,30 @@ public class GlProxyRenderer {
         public EGLSurface eglSurface;
         public boolean failed;
         public final float[] matrix = new float[16];
-        public volatile float shiftX = 0f;
-        public volatile float shiftY = 0f;
         public boolean loggedGeom;
         public boolean applyFullMatrix = true;
-        public boolean isTrackingSource;
+        /** Preview / encoder streams may feed a tracker if their class has no live source. */
+        public boolean trackingCandidate;
+        boolean isSource;
+        public int bufW;
+        public int bufH;
+        /** Last size applied to surfaceTexture, to skip redundant resets. */
+        int appliedW;
+        int appliedH;
+        public float aspect = 1f;
+        public boolean landscape = true;
+        public boolean mismatchLogged;
+        public float zoomInv = ZOOM_BASE;
     }
 
     private static final String TAG = "VisionStab/GL";
-    private static final float ZOOM = 1.15f;
     private static final int EGL_RECORDABLE_ANDROID = 0x3142;
+    /** Zoom when no compensation is needed (1.0 = no crop). */
+    private static final float ZOOM_BASE = 0.95f;
+    /** Hard lower bound for zoomInv (1/1.25). */
+    private static final float ZOOM_MIN = 0.80f;
+    /** Per-frame zoom-out rate; zoom-in is immediate to keep coverage. */
+    private static final float ZOOM_OUT_RATE = 0.04f;
 
     private final HandlerThread thread;
     private final Handler handler;
@@ -64,27 +89,63 @@ public class GlProxyRenderer {
     private int uniformZoomInv;
     private int uniformShift;
     private int uniformSampler;
-    private int uniformSrcSize;
-    private int uniformDstSize;
     private int uniformRot;
+    private int uniformAspect;
     private FloatBuffer quadBuffer;
 
     private int trackFbo;
     private int trackTex;
     private int grayProgram;
     private int grayAttribPos;
-    private int grayUniformTexMatrix;
     private int grayUniformSampler;
-    private java.nio.ByteBuffer readBuffer;
-    private int trackFrameCounter;
-    private static volatile float compX;
-    private static volatile float compY;
-    private static volatile float compRot;
-    private static volatile float currentZoomInv = 0.93f;
-    private static int compLogCounter;
-    private static final MotionTracker tracker = new MotionTracker();
-    private static Handler trackerHandler;
-    private static boolean trackingClaimed;
+    private int grayUniformCrop;
+    private ByteBuffer readBuffer;
+    private byte[] rgbaScratch;
+    private byte[] grayScratch;
+
+    // Cached reflection for SurfaceTexture.getBufferSize() (hidden API);
+    // GL thread only.
+    private final int[] bufferSizeScratch = new int[2];
+    private final int[] eglValueScratch = new int[1];
+    private java.lang.reflect.Method getBufferSizeMethod;
+    private java.lang.reflect.Method sizeGetWidthMethod;
+    private java.lang.reflect.Method sizeGetHeightMethod;
+    private boolean bufferSizeReflectFailed;
+
+    // Tracking state, one per buffer orientation class; GL thread only.
+    // A landscape (sensor-oriented) stream and a portrait (rotated) stream
+    // of the same app never share axes, so each class has its own tracker.
+    private static final long SOURCE_IDLE_NANOS = 1_500_000_000L;
+    private final TrackingState landscapeState = new TrackingState("landscape");
+    private final TrackingState portraitState = new TrackingState("portrait");
+
+    private static final class TrackingState {
+        final String name;
+        final MotionTracker tracker = new MotionTracker();
+        Proxy source;
+        boolean known;
+        float s;
+        float t;
+        float rot;
+        float aspect = 1f;
+        /** System.nanoTime of the last processed frame, 0 if none. */
+        long lastFrameNanos;
+        int logCounter;
+
+        TrackingState(String name) {
+            this.name = name;
+        }
+
+        void clear() {
+            tracker.reset();
+            known = false;
+            s = 0f;
+            t = 0f;
+            rot = 0f;
+            lastFrameNanos = 0L;
+        }
+    }
+
     private static final float[] FLIP_Y_MATRIX = {
             1f, 0f, 0f, 0f,
             0f, -1f, 0f, 0f,
@@ -109,11 +170,8 @@ public class GlProxyRenderer {
         });
     }
 
-    public Proxy createProxy(final Surface target, final boolean applyFullMatrix) {
-        return createProxy(target, applyFullMatrix, false);
-    }
-
-    public Proxy createProxy(final Surface target, final boolean applyFullMatrix, final boolean trackingSource) {
+    public Proxy createProxy(final Surface target, final boolean applyFullMatrix,
+                             final boolean trackingCandidate) {
         try {
             if (!initLatch.await(2, TimeUnit.SECONDS) || initFailed) {
                 log("EGL init failed or timed out");
@@ -130,7 +188,7 @@ public class GlProxyRenderer {
                 Proxy p = new Proxy();
                 p.target = target;
                 p.applyFullMatrix = applyFullMatrix;
-                p.isTrackingSource = trackingSource;
+                p.trackingCandidate = trackingCandidate;
 
                 int[] tex = new int[1];
                 GLES20.glGenTextures(1, tex, 0);
@@ -176,35 +234,21 @@ public class GlProxyRenderer {
             if (p.applyFullMatrix) {
                 p.surfaceTexture.getTransformMatrix(p.matrix);
             } else {
-                java.util.Arrays.fill(p.matrix, 0f);
-                p.matrix[0] = 1f;
-                p.matrix[5] = -1f;
-                p.matrix[10] = 1f;
-                p.matrix[13] = 1f;
-                p.matrix[15] = 1f;
+                System.arraycopy(FLIP_Y_MATRIX, 0, p.matrix, 0, 16);
             }
-            float srcW = 0f;
-            float srcH = 0f;
-            Object bsObj = null;
-            try {
-                bsObj = p.surfaceTexture.getClass().getMethod("getBufferSize").invoke(p.surfaceTexture);
-                if (bsObj != null) {
-                    Object wv = bsObj.getClass().getMethod("getWidth").invoke(bsObj);
-                    Object hv = bsObj.getClass().getMethod("getHeight").invoke(bsObj);
-                    if (wv instanceof Integer) srcW = ((Integer) wv).floatValue();
-                    if (hv instanceof Integer) srcH = ((Integer) hv).floatValue();
-                }
-            } catch (Throwable ignored) {
+            if (queryBufferSize(p.surfaceTexture, bufferSizeScratch)
+                    && bufferSizeScratch[0] > 0 && bufferSizeScratch[1] > 0) {
+                p.bufW = bufferSizeScratch[0];
+                p.bufH = bufferSizeScratch[1];
+                p.aspect = (float) p.bufW / (float) p.bufH;
+                p.landscape = p.bufW >= p.bufH;
             }
             if (!p.loggedGeom) {
                 p.loggedGeom = true;
-                log("geom fullMatrix=" + p.applyFullMatrix + " srcBuffer=" + bsObj
-                        + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
+                log("geom fullMatrix=" + p.applyFullMatrix + " buffer=" + p.bufW + "x" + p.bufH
+                        + " aspect=" + p.aspect + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
                         + p.matrix[4] + "," + p.matrix[5] + ","
                         + p.matrix[12] + "," + p.matrix[13] + "]");
-            }
-            if (p.isTrackingSource) {
-                trackFrame(p);
             }
 
             if (p.eglSurface == null) {
@@ -226,10 +270,51 @@ public class GlProxyRenderer {
                 return;
             }
 
-            int[] value = new int[1];
+            int[] value = eglValueScratch;
             int w = 1280, h = 720;
             if (EGL14.eglQuerySurface(display, p.eglSurface, EGL14.EGL_WIDTH, value, 0) && value[0] > 0) w = value[0];
             if (EGL14.eglQuerySurface(display, p.eglSurface, EGL14.EGL_HEIGHT, value, 0) && value[0] > 0) h = value[0];
+            if (p.bufW <= 0 || p.bufH <= 0) {
+                p.bufW = w;
+                p.bufH = h;
+                p.aspect = (float) w / (float) h;
+                p.landscape = w >= h;
+            }
+
+            TrackingState ts = p.landscape ? landscapeState : portraitState;
+            long now = System.nanoTime();
+            boolean idle = ts.source == null || ts.source.failed
+                    || (ts.lastFrameNanos != 0L && now - ts.lastFrameNanos > SOURCE_IDLE_NANOS);
+            if (p.trackingCandidate && ts.source != p && idle) {
+                if (ts.source != null) ts.source.isSource = false;
+                ts.source = p;
+                p.isSource = true;
+                ts.clear();
+                log("tracking source (" + ts.name + "): buffer " + p.bufW + "x" + p.bufH);
+            }
+            if (p.isSource && ts.source == p) {
+                trackFrame(p, ts, now);
+            } else if (idle && ts.known) {
+                // The stream that fed this orientation class went silent; do
+                // not keep a frozen offset/zoom on a stream that is still live.
+                ts.known = false;
+                ts.s = 0f;
+                ts.t = 0f;
+                ts.rot = 0f;
+            }
+
+            float aspect = p.aspect > 0f ? p.aspect : 1f;
+            float useS = 0f;
+            float useT = 0f;
+            float useRot = 0f;
+            float targetZoom = ZOOM_BASE;
+            if (ts.known) {
+                useS = ts.s;
+                useT = ts.t;
+                useRot = ts.rot;
+                targetZoom = zoomTargetFor(useS, useT, useRot, aspect);
+            }
+            p.zoomInv = nextZoom(p.zoomInv, targetZoom);
 
             GLES20.glViewport(0, 0, w, h);
             GLES20.glClearColor(0f, 0f, 0f, 1f);
@@ -240,11 +325,10 @@ public class GlProxyRenderer {
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
             GLES20.glUniform1i(uniformSampler, 0);
             GLES20.glUniformMatrix4fv(uniformTexMatrix, 1, false, p.matrix, 0);
-            GLES20.glUniform1f(uniformZoomInv, currentZoomInv);
-            GLES20.glUniform2f(uniformShift, compX, compY);
-            GLES20.glUniform1f(uniformRot, compRot);
-            GLES20.glUniform2f(uniformSrcSize, w, h);
-            GLES20.glUniform2f(uniformDstSize, w, h);
+            GLES20.glUniform1f(uniformZoomInv, p.zoomInv);
+            GLES20.glUniform2f(uniformShift, useS, useT);
+            GLES20.glUniform1f(uniformRot, useRot);
+            GLES20.glUniform1f(uniformAspect, aspect);
 
             GLES20.glEnableVertexAttribArray(attribPos);
             GLES20.glVertexAttribPointer(attribPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer);
@@ -258,6 +342,135 @@ public class GlProxyRenderer {
         } finally {
             if (display != null && dummySurface != null) {
                 EGL14.eglMakeCurrent(display, dummySurface, dummySurface, context);
+            }
+        }
+    }
+
+    /**
+     * Reads SurfaceTexture.getBufferSize() through cached reflection. Marks
+     * the path unavailable on the first failure so the caller falls back to
+     * the EGL surface size instead of paying a thrown exception per frame.
+     */
+    private boolean queryBufferSize(SurfaceTexture st, int[] out) {
+        if (bufferSizeReflectFailed) return false;
+        try {
+            if (getBufferSizeMethod == null) {
+                getBufferSizeMethod = SurfaceTexture.class.getMethod("getBufferSize");
+            }
+            Object size = getBufferSizeMethod.invoke(st);
+            if (size == null) return false;
+            if (sizeGetWidthMethod == null) {
+                Class<?> c = size.getClass();
+                sizeGetWidthMethod = c.getMethod("getWidth");
+                sizeGetHeightMethod = c.getMethod("getHeight");
+            }
+            Object wv = sizeGetWidthMethod.invoke(size);
+            Object hv = sizeGetHeightMethod.invoke(size);
+            if (wv instanceof Integer && hv instanceof Integer) {
+                out[0] = (Integer) wv;
+                out[1] = (Integer) hv;
+                return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            bufferSizeReflectFailed = true;
+            log("getBufferSize unavailable, using EGL surface size: " + t);
+            return false;
+        }
+    }
+
+    /** Runs on the GL thread right after updateTexImage, before the main draw. */
+    private void trackFrame(Proxy p, TrackingState state, long nowNanos) {
+        // Liveness is recorded even when tracking is unavailable, otherwise
+        // every candidate proxy would keep re-claiming the source slot.
+        state.lastFrameNanos = nowNanos;
+        if (trackFbo == 0 || grayProgram == 0) return;
+        try {
+            float aspect = p.aspect > 0f ? p.aspect : 1f;
+            float fboAspect = (float) MotionTracker.W / (float) MotionTracker.H;
+            float fx = 1f;
+            float fy = 1f;
+            if (aspect > fboAspect) {
+                fx = fboAspect / aspect;
+            } else {
+                fy = aspect / fboAspect;
+            }
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, trackFbo);
+            GLES20.glViewport(0, 0, MotionTracker.W, MotionTracker.H);
+            GLES20.glUseProgram(grayProgram);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
+            GLES20.glUniform1i(grayUniformSampler, 0);
+            GLES20.glUniform2f(grayUniformCrop, fx, fy);
+            GLES20.glEnableVertexAttribArray(grayAttribPos);
+            GLES20.glVertexAttribPointer(grayAttribPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glDisableVertexAttribArray(grayAttribPos);
+            readBuffer.rewind();
+            GLES20.glReadPixels(0, 0, MotionTracker.W, MotionTracker.H,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuffer);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            readBuffer.rewind();
+            readBuffer.get(rgbaScratch);
+            toGrayFlipped(rgbaScratch, grayScratch);
+            long stamp = p.surfaceTexture.getTimestamp();
+            if (stamp <= 0L) stamp = nowNanos;
+            float[] comp = state.tracker.process(grayScratch, stamp, fx, fy);
+            if (comp == null) return;
+            state.s = comp[0];
+            state.t = comp[1];
+            state.rot = comp[2];
+            state.aspect = aspect;
+            state.known = true;
+            if ((++state.logCounter % 90) == 0) {
+                log("comp[" + state.name + "] s=" + state.s + " t=" + state.t + " rot=" + state.rot
+                        + " A=" + aspect);
+            }
+        } catch (Throwable t) {
+            log("trackFrame failed: " + t);
+        }
+    }
+
+    /**
+     * Smallest zoomInv that keeps the whole sampled region inside the
+     * buffer for the given shift and rotation (aspect-corrected sampling).
+     * The rotated sample for a corner of the zoomed view grows by
+     * 0.5*zoomInv*(|ca| + |sa|/A) along s and 0.5*zoomInv*(|sa|*A + |ca|)
+     * along t, and the shift adds on top; both must stay within +-0.5.
+     */
+    static float zoomTargetFor(float s, float t, float rot, float aspect) {
+        if (!(aspect > 0f)) return ZOOM_BASE;
+        float sa = Math.abs((float) Math.sin(rot));
+        float ca = Math.abs((float) Math.cos(rot));
+        float ds = ca + sa / aspect;
+        float dt = sa * aspect + ca;
+        float limS = (1f - 2f * Math.abs(s)) / Math.max(ds, 1e-3f);
+        float limT = (1f - 2f * Math.abs(t)) / Math.max(dt, 1e-3f);
+        float lim = Math.min(limS, limT);
+        float target = ZOOM_BASE;
+        if (lim < target) target = lim * 0.99f;
+        if (target < ZOOM_MIN) target = ZOOM_MIN;
+        if (target > ZOOM_BASE) target = ZOOM_BASE;
+        return target;
+    }
+
+    /** Zoom in immediately when needed for coverage, ease out otherwise. */
+    static float nextZoom(float current, float target) {
+        if (!(current > 0f)) current = ZOOM_BASE;
+        if (target < current) return target;
+        float v = current + ZOOM_OUT_RATE * (target - current);
+        if (v > ZOOM_BASE) v = ZOOM_BASE;
+        return v;
+    }
+
+    private static void toGrayFlipped(byte[] rgba, byte[] gray) {
+        int w = MotionTracker.W;
+        int h = MotionTracker.H;
+        for (int y = 0; y < h; y++) {
+            int srcRow = (h - 1 - y) * w * 4;
+            int dstRow = y * w;
+            for (int x = 0; x < w; x++) {
+                gray[dstRow + x] = rgba[srcRow + x * 4];
             }
         }
     }
@@ -303,7 +516,7 @@ public class GlProxyRenderer {
         }
 
         float[] quad = {-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f};
-        quadBuffer = java.nio.ByteBuffer.allocateDirect(quad.length * 4)
+        quadBuffer = ByteBuffer.allocateDirect(quad.length * 4)
                 .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
         quadBuffer.put(quad).position(0);
         initTracking();
@@ -341,15 +554,19 @@ public class GlProxyRenderer {
                     "  vUv = aPos * 0.5 + 0.5;\n" +
                     "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
                     "}\n";
+            // vUv is GL style (y up); raw camera texture coords are s right,
+            // t down, so raw = (vUv.x, 1 - vUv.y). Centre-crop that to 16:9
+            // (uCrop = fractions of the buffer covered) so pixels are square.
             String grayFragment =
                     "#extension GL_OES_EGL_image_external : require\n" +
                     "precision mediump float;\n" +
                     "varying vec2 vUv;\n" +
                     "uniform samplerExternalOES uSampler;\n" +
-                    "uniform mat4 uTexMatrix;\n" +
+                    "uniform vec2 uCrop;\n" +
                     "void main() {\n" +
-                    "  vec4 tc = uTexMatrix * vec4(vUv, 0.0, 1.0);\n" +
-                    "  float l = dot(texture2D(uSampler, tc.xy).rgb, vec3(0.299, 0.587, 0.114));\n" +
+                    "  vec2 raw = vec2(vUv.x, 1.0 - vUv.y);\n" +
+                    "  vec2 tc = 0.5 + (raw - 0.5) * uCrop;\n" +
+                    "  float l = dot(texture2D(uSampler, tc).rgb, vec3(0.299, 0.587, 0.114));\n" +
                     "  gl_FragColor = vec4(l, l, l, 1.0);\n" +
                     "}\n";
             int vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader);
@@ -363,84 +580,24 @@ public class GlProxyRenderer {
             GLES20.glGetProgramiv(grayProgram, GLES20.GL_LINK_STATUS, linkStatus, 0);
             if (linkStatus[0] == 0) {
                 log("gray program link failed");
-                trackFbo = 0;
+                grayProgram = 0;
                 return;
             }
             grayAttribPos = GLES20.glGetAttribLocation(grayProgram, "aPos");
-            grayUniformTexMatrix = GLES20.glGetUniformLocation(grayProgram, "uTexMatrix");
             grayUniformSampler = GLES20.glGetUniformLocation(grayProgram, "uSampler");
-            readBuffer = java.nio.ByteBuffer.allocateDirect(MotionTracker.W * MotionTracker.H * 4)
+            grayUniformCrop = GLES20.glGetUniformLocation(grayProgram, "uCrop");
+            readBuffer = ByteBuffer.allocateDirect(MotionTracker.W * MotionTracker.H * 4)
                     .order(java.nio.ByteOrder.nativeOrder());
-            if (trackerHandler == null) {
-                HandlerThread t = new HandlerThread("VisionStabTrack");
-                t.start();
-                trackerHandler = new Handler(t.getLooper());
-            }
+            rgbaScratch = new byte[MotionTracker.W * MotionTracker.H * 4];
+            grayScratch = new byte[MotionTracker.W * MotionTracker.H];
             log("tracking initialized");
         } catch (Throwable t) {
             log("initTracking failed: " + t);
             trackFbo = 0;
+            grayProgram = 0;
         }
     }
 
-    private void trackFrame(Proxy p) {
-        if (trackFbo == 0 || grayProgram == 0) return;
-        if ((++trackFrameCounter & 1) != 0) return;
-        try {
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, trackFbo);
-            GLES20.glViewport(0, 0, MotionTracker.W, MotionTracker.H);
-            GLES20.glUseProgram(grayProgram);
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
-            GLES20.glUniform1i(grayUniformSampler, 0);
-            GLES20.glUniformMatrix4fv(grayUniformTexMatrix, 1, false, FLIP_Y_MATRIX, 0);
-            GLES20.glEnableVertexAttribArray(grayAttribPos);
-            GLES20.glVertexAttribPointer(grayAttribPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer);
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            GLES20.glDisableVertexAttribArray(grayAttribPos);
-            readBuffer.rewind();
-            GLES20.glReadPixels(0, 0, MotionTracker.W, MotionTracker.H,
-                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuffer);
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-            final byte[] rgba = new byte[MotionTracker.W * MotionTracker.H * 4];
-            readBuffer.rewind();
-            readBuffer.get(rgba);
-            final long ts = System.nanoTime();
-            trackerHandler.post(() -> {
-                byte[] gray = toGrayFlipped(rgba);
-                float[] comp = tracker.process(gray, ts);
-                if (comp != null) {
-                    compX = comp[0];
-                    compY = comp[1];
-                    compRot = comp[2];
-                    float need = Math.max(Math.max(Math.abs(compX), Math.abs(compY)), Math.abs(compRot) * 0.7f);
-                    float targetZoomInv = need < 0.006f ? 0.95f : 1f - 2f * need * 1.15f;
-                    if (targetZoomInv < 0.84f) targetZoomInv = 0.84f;
-                    if (targetZoomInv > 0.95f) targetZoomInv = 0.95f;
-                    currentZoomInv += 0.02f * (targetZoomInv - currentZoomInv);
-                    if ((++compLogCounter % 90) == 0) {
-                        log("comp x=" + compX + " y=" + compY + " rot=" + compRot + " zoomInv=" + currentZoomInv);
-                    }
-                }
-            });
-        } catch (Throwable t) {
-            log("trackFrame failed: " + t);
-        }
-    }
-
-    private static byte[] toGrayFlipped(byte[] rgba) {
-        int w = MotionTracker.W;
-        int h = MotionTracker.H;
-        byte[] gray = new byte[w * h];
-        for (int y = 0; y < h; y++) {
-            int srcRow = (h - 1 - y) * w * 4;
-            int dstRow = y * w;
-            for (int x = 0; x < w; x++) {
-                gray[dstRow + x] = rgba[srcRow + x * 4];
-            }
-        }
-        return gray;
-    }
     private void compileProgram() {
         String vertexShader =
                 "attribute vec2 aPos;\n" +
@@ -450,6 +607,9 @@ public class GlProxyRenderer {
                 "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
                 "}\n";
 
+        // Zoom around the view centre, map to buffer coords, undo the
+        // tracked rotation with aspect correction, then translate. The
+        // final clamp only bites if the zoom lagged a sudden shake step.
         String fragmentShader =
                 "#extension GL_OES_EGL_image_external : require\n" +
                 "precision mediump float;\n" +
@@ -459,23 +619,19 @@ public class GlProxyRenderer {
                 "uniform float uZoomInv;\n" +
                 "uniform vec2 uShift;\n" +
                 "uniform float uRot;\n" +
-                "uniform vec2 uSrcSize;\n" +
-                "uniform vec2 uDstSize;\n" +
+                "uniform float uAspect;\n" +
                 "void main() {\n" +
-                "  vec2 uv = vUv;\n" +
-                "  float srcAsp = uSrcSize.x / uSrcSize.y;\n" +
-                "  float dstAsp = uDstSize.x / uDstSize.y;\n" +
-                "  if (srcAsp > dstAsp) { uv.x = (uv.x - 0.5) * (dstAsp / srcAsp) + 0.5; }\n" +
-                "  else { uv.y = (uv.y - 0.5) * (srcAsp / dstAsp) + 0.5; }\n" +
-                "  uv = (uv - 0.5) * uZoomInv + 0.5;\n" +
-                "  uv = clamp(uv, 0.001, 0.999);\n" +
-                "  vec4 tc = uTexMatrix * vec4(uv, 0.0, 1.0);\n" +
-                "  vec2 cRot = tc.xy - 0.5;\n" +
+                "  vec2 uv = (vUv - 0.5) * uZoomInv + 0.5;\n" +
+                "  vec4 tcm = uTexMatrix * vec4(uv, 0.0, 1.0);\n" +
+                "  vec2 tc = tcm.xy;\n" +
+                "  float A = max(uAspect, 0.01);\n" +
+                "  vec2 q = vec2((tc.x - 0.5) * A, tc.y - 0.5);\n" +
                 "  float ca = cos(uRot);\n" +
                 "  float sa = sin(uRot);\n" +
-                "  tc.xy = 0.5 + mat2(ca, sa, -sa, ca) * cRot;\n" +
-                "  tc.xy += uShift;\n" +
-                "  gl_FragColor = texture2D(uSampler, tc.xy);\n" +
+                "  q = vec2(ca * q.x - sa * q.y, sa * q.x + ca * q.y);\n" +
+                "  tc = vec2(0.5 + q.x / A, 0.5 + q.y) + uShift;\n" +
+                "  tc = clamp(tc, 0.001, 0.999);\n" +
+                "  gl_FragColor = texture2D(uSampler, tc);\n" +
                 "}\n";
         int vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader);
         int fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShader);
@@ -495,9 +651,8 @@ public class GlProxyRenderer {
         uniformZoomInv = GLES20.glGetUniformLocation(program, "uZoomInv");
         uniformShift = GLES20.glGetUniformLocation(program, "uShift");
         uniformSampler = GLES20.glGetUniformLocation(program, "uSampler");
-        uniformSrcSize = GLES20.glGetUniformLocation(program, "uSrcSize");
-        uniformDstSize = GLES20.glGetUniformLocation(program, "uDstSize");
         uniformRot = GLES20.glGetUniformLocation(program, "uRot");
+        uniformAspect = GLES20.glGetUniformLocation(program, "uAspect");
     }
 
     private int compileShader(int type, String source) {

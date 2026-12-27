@@ -1,5 +1,6 @@
 package com.visionstab.module;
 
+import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.graphics.ImageFormat;
@@ -19,30 +20,39 @@ import java.util.Set;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+/**
+ * VisionStab LSPosed module (phase 2).
+ *
+ * Strategy: intercept Camera2 at the two points every app (including
+ * CameraX, which sits on top of Camera2) must pass through:
+ *   1. CaptureRequest.Builder.addTarget/removeTarget  -> targets become proxies
+ *   2. CameraDeviceImpl.createCaptureSession*         -> session outputs become proxies
+ * Frames produced by the HAL into a proxy SurfaceTexture are rendered by
+ * GlProxyRenderer into the app's original Surface with the stabilization
+ * transform applied. Streams whose format cannot be rendered through EGL
+ * (JPEG / plain YUV ImageReader stills) are passed through untouched.
+ *
+ * The module is scoped per app in the LSPosed manager; inside the module UI
+ * an on/off switch (shared preference "enabled", read through LSPosed's
+ * XSharedPreferences) decides whether new camera surfaces are proxied.
+ * Surfaces already proxied keep running until their camera session ends.
+ */
 public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "VisionStab";
-
-    private static final Set<String> TARGETS = new java.util.HashSet<>();
-    static {
-        TARGETS.add("com.motorola.camera2");
-        TARGETS.add("com.whatsapp");
-        TARGETS.add("com.instagram.android");
-        TARGETS.add("com.zhiliaoapp.musically");
-        TARGETS.add("net.sourceforge.opencamera");
-        TARGETS.add("org.fossify.camera");
-        TARGETS.add("org.lineageos.aperture");
-        TARGETS.add("com.google.android.GoogleCamera");
-        TARGETS.add("com.android.camera2");
-    }
+    static final String MODULE_PKG = "com.visionstab.module";
+    static final String PREFS_NAME = "visionstab";
+    static final String KEY_ENABLED = "enabled";
 
     private GlProxyRenderer renderer;
     private String currentPackage = "";
-    private boolean trackingClaimed;
+    private boolean disabledLogged;
+    private boolean prefUnreadableLogged;
     private final Map<Surface, Surface> origToProxy =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, Surface> proxyToOrig =
@@ -51,13 +61,18 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Set<Surface> passthrough =
             Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
+    private final Map<Surface, Integer> surfaceFormatCache =
+            Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, Boolean> previewCache =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, Boolean> encoderCache =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private boolean surfaceUtilsFailLogged;
-    private final Map<Surface, Integer> surfaceFormatCache =
-            Collections.synchronizedMap(new IdentityHashMap<>());
+    // Default buffer size per original Surface, learned from
+    // SurfaceTexture.setDefaultBufferSize / MediaRecorder.setVideoSize /
+    // OutputConfiguration sizes. Critical: a proxy SurfaceTexture with a
+    // 0x0 default size makes the HAL pick wrong stream sizes and makes
+    // getTransformMatrix produce a bogus rotation/scale.
     private final Map<Surface, int[]> surfaceSizes =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<SurfaceTexture, Surface> textureToSurface =
@@ -67,6 +82,9 @@ public class MainHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
+        // Universal: no package whitelist. LSPosed scope selection in the
+        // manager decides which apps get injection; hooks only fire when
+        // camera APIs are actually used. Skip system_server and ourselves.
         if ("android".equals(lpparam.packageName)
                 || "com.visionstab.module".equals(lpparam.packageName)) {
             return;
@@ -76,6 +94,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
         ClassLoader cl = lpparam.classLoader;
 
+        // 1) CaptureRequest.Builder.addTarget / removeTarget
         try {
             Class<?> builderCls = XposedHelpers.findClass(
                     "android.hardware.camera2.CaptureRequest$Builder", cl);
@@ -98,6 +117,8 @@ public class MainHook implements IXposedHookLoadPackage {
             log("builder hook failed: " + t);
         }
 
+        // 1a) Track each Surface's default buffer size so proxies can be
+        // created with the same size (see surfaceSizes comment).
         try {
             Class<?> stCls = XposedHelpers.findClass("android.graphics.SurfaceTexture", cl);
             XposedBridge.hookAllMethods(stCls, "setDefaultBufferSize", new XC_MethodHook() {
@@ -164,6 +185,7 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             log("recorder size tracking failed: " + t);
         }
+
         try {
             Class<?> codecCls = XposedHelpers.findClass("android.media.MediaCodec", cl);
             XposedBridge.hookAllMethods(codecCls, "createInputSurface", new XC_MethodHook() {
@@ -179,6 +201,10 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             log("MediaCodec hook failed: " + t);
         }
+
+        // 1b) ImageReader surfaces (YUV/JPEG stills and analysis) must never
+        // be substituted: a SurfaceTexture proxy negotiates RGBA and the
+        // app crashes on format mismatch. Mark them passthrough at creation.
         try {
             Class<?> readerCls = XposedHelpers.findClass("android.media.ImageReader", cl);
             XposedBridge.hookAllMethods(readerCls, "newInstance", new XC_MethodHook() {
@@ -213,6 +239,8 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             log("ImageReader hook failed: " + t);
         }
+
+        // 2) CameraDeviceImpl.createCaptureSession* (all overloads)
         try {
             Class<?> implCls = XposedHelpers.findClass(
                     "android.hardware.camera2.impl.CameraDeviceImpl", cl);
@@ -286,6 +314,11 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * Android 14 OutputConfiguration stores surfaces in an ArrayList field
+     * named "mSurfaces" (there is no single "mSurface" field anymore).
+     * Mutating that list in place is how the session gets proxy surfaces.
+     */
     private List<Surface> ocSurfaces(OutputConfiguration oc) throws Exception {
         try {
             Field f = oc.getClass().getDeclaredField("mSurfaces");
@@ -303,6 +336,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (s != null) l.add(s);
         return l;
     }
+
     private int querySurfaceFormat(Surface surface) {
         Integer cached = surfaceFormatCache.get(surface);
         if (cached != null) return cached;
@@ -357,6 +391,7 @@ public class MainHook implements IXposedHookLoadPackage {
             log("SurfaceUtils query failed: " + t);
         }
     }
+
     private int ocWidth(OutputConfiguration oc) {
         try {
             Field f = oc.getClass().getDeclaredField("mConfiguredSize");
@@ -378,6 +413,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         return 0;
     }
+
     private int queryFormat(OutputConfiguration oc) {
         try {
             Field f = oc.getClass().getDeclaredField("mConfiguredFormat");
@@ -397,28 +433,22 @@ public class MainHook implements IXposedHookLoadPackage {
         return -1;
     }
 
-    private Surface ocSurface(OutputConfiguration oc) throws Exception {
-        Field f = oc.getClass().getDeclaredField("mSurface");
-        f.setAccessible(true);
-        return (Surface) f.get(oc);
-    }
-
-    private void setOcSurface(OutputConfiguration oc, Surface s) throws Exception {
-        Field f = oc.getClass().getDeclaredField("mSurface");
-        f.setAccessible(true);
-        f.set(oc, s);
-    }
-
     private boolean isSurfaceTextureBacked(Surface surface) {
         synchronized (textureToSurface) {
             return textureToSurface.containsValue(surface);
         }
     }
+
     private Surface proxyFor(Surface original) {
         return proxyFor(original, 0, 0);
     }
 
     private void applySize(GlProxyRenderer.Proxy proxy, Surface original, int widthHint, int heightHint) {
+        // Size priority depends on stream type:
+        // - Preview streams: the OutputConfiguration size IS the stream
+        //   buffer size the HAL will deliver (may be portrait while the
+        //   SurfaceTexture registry holds the landscape sensor size).
+        // - Other streams: ask the producer (registry, then SurfaceUtils).
         int w = 0;
         int h = 0;
         int[] sz = surfaceSizes.get(original);
@@ -447,19 +477,66 @@ public class MainHook implements IXposedHookLoadPackage {
             w = widthHint;
             h = heightHint;
         }
+        // addTarget fires for every CaptureRequest; only touch the proxy
+        // SurfaceTexture when the resolved stream size actually changed.
+        if (w <= 0 || h <= 0 || (w == proxy.appliedW && h == proxy.appliedH)) return;
         log("applySize " + w + "x" + h + " hint=" + widthHint + "x" + heightHint
                 + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none")
                 + " preview=" + preview);
-        if (w > 0 && h > 0 && proxy.surfaceTexture != null) {
+        if (proxy.surfaceTexture != null) {
             try {
                 proxy.surfaceTexture.setDefaultBufferSize(w, h);
+                proxy.appliedW = w;
+                proxy.appliedH = h;
             } catch (Throwable t) {
                 log("setDefaultBufferSize failed: " + t);
             }
         }
     }
+
+    /**
+     * Reads the module's enabled switch. The module UI stores it in a
+     * world-readable preference (LSPosed new XSharedPreferences: the module
+     * declares the xposedsharedprefs meta-data). Any failure falls back to
+     * enabled so a missing/old UI never silently disables stabilization.
+     */
+    private boolean moduleEnabled() {
+        try {
+            XSharedPreferences pref = new XSharedPreferences(MODULE_PKG, PREFS_NAME);
+            if (!pref.getFile().canRead()) {
+                if (!prefUnreadableLogged) {
+                    prefUnreadableLogged = true;
+                    log("module prefs not readable, staying enabled");
+                }
+                return true;
+            }
+            pref.reload();
+            return pref.getBoolean(KEY_ENABLED, true);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     private Surface proxyFor(Surface original, int widthHint, int heightHint) {
         if (original == null || !original.isValid()) return original;
+        // A surface that was already swapped keeps its proxy for the whole
+        // session, even after the module is switched off, so addTarget and
+        // removeTarget stay consistent.
+        synchronized (origToProxy) {
+            Surface existing = origToProxy.get(original);
+            if (existing != null) {
+                GlProxyRenderer.Proxy existingProxy = origProxyObj.get(original);
+                if (existingProxy != null) applySize(existingProxy, original, widthHint, heightHint);
+                return existing;
+            }
+        }
+        if (!moduleEnabled()) {
+            if (!disabledLogged) {
+                disabledLogged = true;
+                log("disabled in module settings, passing new surfaces through");
+            }
+            return original;
+        }
         synchronized (passthrough) {
             if (passthrough.contains(original)) return original;
         }
@@ -471,28 +548,25 @@ public class MainHook implements IXposedHookLoadPackage {
             return original;
         }
         boolean encoder = queryIsHwVideoEncoder(original);
-        log("stream classify preview=" + queryIsSurfaceForPreview(original)
+        boolean preview = queryIsSurfaceForPreview(original);
+        log("stream classify preview=" + preview
+                + " encoder=" + encoder
                 + " stBacked=" + isSurfaceTextureBacked(original)
                 + " surfaceFormat=" + surfaceFormat);
-        synchronized (origToProxy) {
-            Surface existing = origToProxy.get(original);
-            if (existing != null) {
-                GlProxyRenderer.Proxy existingProxy = origProxyObj.get(original);
-                if (existingProxy != null) applySize(existingProxy, original, widthHint, heightHint);
-                return existing;
-            }
-        }
         if (renderer == null) {
             renderer = new GlProxyRenderer();
         }
+        // TikTok's preview consumer expects raw buffer orientation:
+        // flip-Y-only copy (no view rotation) for that app only.
         boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
-        boolean claimTracking = false;
-        if (!trackingClaimed && (tikTok || queryIsSurfaceForPreview(original))) {
-            trackingClaimed = true;
-            claimTracking = true;
-        }
+        // Encoder (recording) streams: buffer-to-buffer flip-Y only, so
+        // encoded frames keep sensor orientation. Display streams: full
+        // transform matrix. TikTok preview behaves like encoder streams.
         boolean fullMatrix = !tikTok && !encoder;
-        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, fullMatrix, claimTracking);
+        // Preview and encoder streams may feed a tracker; the renderer picks
+        // one live source per buffer orientation class on the GL thread.
+        boolean trackingCandidate = tikTok || preview || encoder;
+        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, fullMatrix, trackingCandidate);
         if (proxy == null) {
             log("could not create proxy, passing through");
             return original;
@@ -503,9 +577,11 @@ public class MainHook implements IXposedHookLoadPackage {
             proxyToOrig.put(proxy.surface, original);
             origProxyObj.put(original, proxy);
         }
-        log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix);
+        log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix
+                + " trackingCandidate=" + trackingCandidate);
         return proxy.surface;
     }
+
     private void log(String msg) {
         XposedBridge.log(TAG + ": " + msg);
     }

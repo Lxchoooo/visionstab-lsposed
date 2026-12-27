@@ -1,110 +1,200 @@
 package com.visionstab.module;
 
+/**
+ * Block-matching motion estimator on 320x180 grayscale frames.
+ *
+ * The renderer hands in a square-pixel, centre-cropped view of the camera
+ * buffer (16:9 FBO), so pixel displacement is isotropic and a rotation of
+ * the image is a rotation in pixels.
+ *
+ * Each frame is matched coarse-to-fine (subsampled SAD over +-SEARCH, then
+ * full-resolution refinement and a parabola subpixel step). The block
+ * displacements are fitted with a rotation-aware weighted least-squares
+ * model (dx = tx - th*ry, dy = ty + th*rx), outliers are trimmed once and
+ * the model is refitted.
+ *
+ * Output (buffer fractions, s right and t down; angle in radians in the
+ * same sense):
+ *   [0] sampling shift along s that cancels the high-pass motion
+ *   [1] sampling shift along t
+ *   [2] sampling rotation
+ * i.e. the stabilised view samples frame(q + shift) rotated by +rot about
+ * the buffer centre. Call process() from one thread; the returned array is
+ * reused by the next call.
+ */
 public class MotionTracker {
 
     static final int W = 320;
     static final int H = 180;
     private static final int BLOCK = 16;
+    private static final int HALF = BLOCK / 2;
     private static final int SEARCH = 12;
-    private static final int STEP = 32;
-    private static final float MAX_SHIFT = 0.06f;
-    private static final float MAX_ROT = 0.06f;
-    private static final float CUTOFF_HZ = 0.35f;
-    private static final float DEADBAND = 0.0032f;
-    private static final float DEADBAND_Y = 0.0045f;
-    private static final float ROT_DEADBAND = 0.0038f;
-    private static final float MAX_SAD_PER_PIXEL = 22f;
+    private static final int REFINE = 2;
+    private static final int COARSE_STEP = 2;
+    private static final int MAX_BLOCKS = 32;
+    // 7x4 block centres, symmetric about the frame centre so the rotation
+    // term of the fit is not biased by an off-centre sample cloud. Every
+    // centre keeps a HALF+SEARCH+REFINE+1 = 23 px rim inside the frame.
+    private static final int GRID_START_X = 28;
+    private static final int GRID_STEP_X = 44;
+    private static final int GRID_END_X = 292;
+    private static final int GRID_START_Y = 30;
+    private static final int GRID_STEP_Y = 40;
+    private static final int GRID_END_Y = 150;
 
-    private byte[] prev;
+    private static final float MAX_SHIFT = 0.06f;
+    private static final float MAX_ROT = 0.05f;
+    private static final float MAX_STEP_SHIFT = 0.05f;
+    private static final float MAX_STEP_ROT = 0.04f;
+    private static final float CUTOFF_HZ = 0.35f;
+    private static final float FADE = 0.8f;
+    private static final float DEADBAND_S = 0.0008f;
+    private static final float DEADBAND_T = 0.0012f;
+    private static final float DEADBAND_ROT = 0.0010f;
+    private static final float MAX_SAD_PER_PIXEL = 20f;
+    private static final float INLIER_PX = 1.5f;
+    private static final float GAP_DT = 0.5f;
+    private static final float MIN_INLIER_FRACTION = 0.35f;
+
+    private final byte[] prevBuf = new byte[W * H];
+    private final float[] dxs = new float[MAX_BLOCKS];
+    private final float[] dys = new float[MAX_BLOCKS];
+    private final float[] sads = new float[MAX_BLOCKS];
+    private final float[] weights = new float[MAX_BLOCKS];
+    private final float[] rxs = new float[MAX_BLOCKS];
+    private final float[] rys = new float[MAX_BLOCKS];
+    private final boolean[] inlier = new boolean[MAX_BLOCKS];
+    private final float[] motion = new float[3];
+    private final float[] fit = new float[3];
+
+    private boolean hasPrev;
+    private float cropFx = 1f;
+    private float cropFy = 1f;
+
     private float posX;
     private float posY;
     private float posA;
     private float smoothX;
     private float smoothY;
     private float smoothA;
-    private float lastShiftX;
-    private float lastShiftY;
-    private float lastRot;
-    private float smoothSpeed;
-    private float outShiftX;
-    private float outShiftY;
-    private float outRot;
+    private float panSpeed;
     private long lastNanos;
 
-    public synchronized float[] process(byte[] gray, long timestampNanos) {
-        if (prev == null || gray.length != W * H) {
-            prev = gray;
+    /** Drops all history and the current compensation (new camera session). */
+    public synchronized void reset() {
+        hasPrev = false;
+        posX = posY = posA = 0f;
+        smoothX = smoothY = smoothA = 0f;
+        panSpeed = 0f;
+        lastNanos = 0L;
+        motion[0] = motion[1] = motion[2] = 0f;
+    }
+
+    /**
+     * @param gray 320x180 grayscale frame, row 0 at the top of the cropped view
+     * @param timestampNanos frame timestamp in nanoseconds
+     * @param cropX fraction of the buffer width covered by the FBO (<= 1)
+     * @param cropY fraction of the buffer height covered by the FBO (<= 1)
+     * @return the shared {shiftS, shiftT, rot} array, or null on the first
+     *         frame and on invalid input
+     */
+    public synchronized float[] process(byte[] gray, long timestampNanos, float cropX, float cropY) {
+        if (gray == null || gray.length != W * H) return null;
+        if (!(cropX > 0f)) cropX = 1f;
+        if (!(cropY > 0f)) cropY = 1f;
+        if (!hasPrev) {
+            System.arraycopy(gray, 0, prevBuf, 0, gray.length);
+            hasPrev = true;
+            cropFx = cropX;
+            cropFy = cropY;
             lastNanos = timestampNanos;
             return null;
         }
         float dt = (timestampNanos - lastNanos) / 1e9f;
         lastNanos = timestampNanos;
-        if (dt <= 0f || dt > 0.5f) {
-            prev = gray;
-            return null;
+        if (dt <= 0f || dt > GAP_DT) {
+            System.arraycopy(gray, 0, prevBuf, 0, gray.length);
+            cropFx = cropX;
+            cropFy = cropY;
+            panSpeed *= 0.5f;
+            return fadeOut();
         }
+        cropFx = cropX;
+        cropFy = cropY;
 
-        float[] dxs = new float[64];
-        float[] dys = new float[64];
-        float[] sads = new float[64];
-        int[] cxs = new int[64];
-        int[] cys = new int[64];
         int count = 0;
-
-        for (int cy = 24; cy + BLOCK / 2 + SEARCH < H - 8 && count < dxs.length; cy += STEP) {
-            for (int cx = 24; cx + BLOCK / 2 + SEARCH < W - 8 && count < dxs.length; cx += STEP) {
-                float[] motion = blockMatch(prev, gray, cx - BLOCK / 2, cy - BLOCK / 2);
-                if (motion != null) {
-                    dxs[count] = motion[0];
-                    dys[count] = motion[1];
-                    sads[count] = motion[2];
-                    cxs[count] = cx;
-                    cys[count] = cy;
-                    count++;
-                }
+        for (int cy = GRID_START_Y; cy <= GRID_END_Y && count < MAX_BLOCKS; cy += GRID_STEP_Y) {
+            for (int cx = GRID_START_X; cx <= GRID_END_X && count < MAX_BLOCKS; cx += GRID_STEP_X) {
+                float[] m = blockMatch(prevBuf, gray, cx - HALF, cy - HALF);
+                if (m == null) continue;
+                dxs[count] = m[0];
+                dys[count] = m[1];
+                sads[count] = m[2];
+                weights[count] = 1f / (1f + m[2] * 0.15f);
+                rxs[count] = cx - W * 0.5f;
+                rys[count] = cy - H * 0.5f;
+                count++;
             }
         }
-        prev = gray;
-        if (count < 8) return decay();
+        System.arraycopy(gray, 0, prevBuf, 0, gray.length);
+        if (count < 8) return fadeOut();
 
-        float medX = median(dxs, count);
-        float medY = median(dys, count);
-
-        double sumX = 0, sumY = 0, sumSad = 0, sumW = 0;
-        double rotNum = 0, rotDen = 0;
-        int inliers = 0;
+        if (!fit(count, false, fit)) return fadeOut();
+        float tx = fit[0];
+        float ty = fit[1];
+        float th = fit[2];
+        float limit2 = INLIER_PX * INLIER_PX;
+        int inl = 0;
+        float inlSad = 0f;
+        float inlW = 0f;
         for (int i = 0; i < count; i++) {
-            if (Math.abs(dxs[i] - medX) <= 2f && Math.abs(dys[i] - medY) <= 2f) {
-                double wgt = 1.0 / (1.0 + sads[i] * 0.12);
-                sumW += wgt;
-                sumX += wgt * dxs[i];
-                sumY += wgt * dys[i];
-                sumSad += sads[i];
-                double rx = cxs[i] - W / 2.0;
-                double ry = cys[i] - H / 2.0;
-                double du = dxs[i] - medX;
-                double dv = dys[i] - medY;
-                rotNum += wgt * (rx * dv - ry * du);
-                rotDen += wgt * (rx * rx + ry * ry);
-                inliers++;
+            float ex = dxs[i] - (tx - th * rys[i]);
+            float ey = dys[i] - (ty + th * rxs[i]);
+            boolean ok = ex * ex + ey * ey < limit2;
+            inlier[i] = ok;
+            if (ok) {
+                inl++;
+                inlSad += weights[i] * sads[i];
+                inlW += weights[i];
             }
         }
-        if (inliers < 6) return decay();
+        if (inl < 8 || inl < count * MIN_INLIER_FRACTION) return fadeOut();
+        if (inl < count) {
+            if (!fit(count, true, fit)) return fadeOut();
+            tx = fit[0];
+            ty = fit[1];
+            th = fit[2];
+            inl = 0;
+            inlSad = 0f;
+            inlW = 0f;
+            for (int i = 0; i < count; i++) {
+                if (!inlier[i]) continue;
+                float ex = dxs[i] - (tx - th * rys[i]);
+                float ey = dys[i] - (ty + th * rxs[i]);
+                if (ex * ex + ey * ey >= limit2) {
+                    inlier[i] = false;
+                    continue;
+                }
+                inl++;
+                inlSad += weights[i] * sads[i];
+                inlW += weights[i];
+            }
+            if (inl < 8) return fadeOut();
+        }
+        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) return fadeOut();
 
-        float meanSadPerPixel = (float) (sumSad / inliers / (BLOCK * BLOCK));
-        if (meanSadPerPixel > MAX_SAD_PER_PIXEL) return decay();
-
-        float dxPix = (float) (sumX / sumW);
-        float dyPix = (float) (sumY / sumW);
-        float dAng = rotDen > 1.0 ? (float) (rotNum / rotDen) : 0f;
-
-        posX += dxPix / W;
-        posY += dyPix / H;
+        float dS = clamp(tx / W * cropFx, MAX_STEP_SHIFT);
+        float dT = clamp(ty / H * cropFy, MAX_STEP_SHIFT);
+        float dAng = clamp(th, MAX_STEP_ROT);
+        posX += dS;
+        posY += dT;
         posA += dAng;
 
-        float speed = (float) Math.hypot(dxPix / W, dyPix / H) / dt;
-        smoothSpeed += 0.08f * (speed - smoothSpeed);
-        float adapt = Math.min(1f, smoothSpeed * 1.5f);
+        // The cutoff follows the speed of the smoothed path (real panning),
+        // not the frame-to-frame speed, so hand shake does not widen the
+        // pass band it is meant to remove.
+        float adapt = clamp((panSpeed - 0.08f) * 2.5f, 1f);
+        if (adapt < 0f) adapt = 0f;
         float cutoff = CUTOFF_HZ + 1.6f * adapt;
         float alpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * cutoff * dt));
         if (alpha < 0.02f) alpha = 0.02f;
@@ -113,76 +203,70 @@ public class MotionTracker {
         float rotAlpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * rotCutoff * dt));
         if (rotAlpha < 0.015f) rotAlpha = 0.015f;
         if (rotAlpha > 0.45f) rotAlpha = 0.45f;
+        float prevSmoothX = smoothX;
+        float prevSmoothY = smoothY;
         smoothX += alpha * (posX - smoothX);
         smoothY += alpha * (posY - smoothY);
         smoothA += rotAlpha * (posA - smoothA);
-
-        float shiftX = clamp(posX - smoothX, MAX_SHIFT);
-        float shiftY = clamp(smoothY - posY, MAX_SHIFT);
-        float rot = clamp(smoothA - posA, MAX_ROT);
-        shiftX = softDeadband(shiftX, DEADBAND);
-        shiftY = softDeadband(shiftY, DEADBAND_Y);
-        rot = softDeadband(rot, ROT_DEADBAND);
-        float diffX = shiftX - outShiftX;
-        float diffY = shiftY - outShiftY;
-        float big = Math.max(Math.abs(diffX), Math.abs(diffY));
-        float outAlpha = big > 0.012f ? 0.85f : 0.45f;
-        outShiftX += clampStep(diffX * outAlpha, 0.008f);
-        outShiftY += clampStep(diffY * outAlpha, 0.008f);
-        float diffR = rot - outRot;
-        float rotOutAlpha = Math.abs(diffR) > 0.010f ? 0.70f : 0.30f;
-        outRot += clampStep(diffR * rotOutAlpha, 0.004f);
-        lastShiftX = outShiftX;
-        lastShiftY = outShiftY;
-        lastRot = outRot;
-        return new float[]{outShiftX, outShiftY, outRot};
+        float panNow = (float) Math.hypot(smoothX - prevSmoothX, smoothY - prevSmoothY) / dt;
+        panSpeed += 0.08f * (panNow - panSpeed);
+        return output();
     }
 
-    private float[] decay() {
-        outShiftX *= 0.85f;
-        outShiftY *= 0.85f;
-        outRot *= 0.85f;
-        if (Math.abs(outShiftX) < 0.001f) outShiftX = 0f;
-        if (Math.abs(outShiftY) < 0.001f) outShiftY = 0f;
-        if (Math.abs(outRot) < 0.001f) outRot = 0f;
-        lastShiftX = outShiftX;
-        lastShiftY = outShiftY;
-        lastRot = outRot;
-        return new float[]{lastShiftX, lastShiftY, lastRot};
+    private float[] output() {
+        motion[0] = deadband(clamp(posX - smoothX, MAX_SHIFT), DEADBAND_S);
+        motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT), DEADBAND_T);
+        motion[2] = deadband(clamp(posA - smoothA, MAX_ROT), DEADBAND_ROT);
+        return motion;
     }
 
-    private static float clamp(float v, float max) {
-        if (v > max) return max;
-        if (v < -max) return -max;
-        return v;
+    /** Eases the pending compensation towards zero after a cut or a gap. */
+    private float[] fadeOut() {
+        posX = smoothX + (posX - smoothX) * FADE;
+        posY = smoothY + (posY - smoothY) * FADE;
+        posA = smoothA + (posA - smoothA) * FADE;
+        return output();
     }
 
-    private static float softDeadband(float v, float db) {
-        float a = Math.abs(v);
-        if (a <= db) return 0f;
-        return (v > 0f ? 1f : -1f) * (a - db);
-    }
-
-    private static float clampStep(float v, float maxStep) {
-        if (v > maxStep) return maxStep;
-        if (v < -maxStep) return -maxStep;
-        return v;
-    }
-
-    private static float median(float[] values, int count) {
-        float[] copy = new float[count];
-        System.arraycopy(values, 0, copy, 0, count);
-        java.util.Arrays.sort(copy);
-        return copy[count / 2];
+    private boolean fit(int count, boolean useInliers, float[] out) {
+        double sw = 0, srx = 0, sry = 0, srr = 0, rdx = 0, rdy = 0, rterm = 0;
+        for (int i = 0; i < count; i++) {
+            if (useInliers && !inlier[i]) continue;
+            double w = weights[i];
+            double rx = rxs[i];
+            double ry = rys[i];
+            double dx = dxs[i];
+            double dy = dys[i];
+            sw += w;
+            srx += w * rx;
+            sry += w * ry;
+            srr += w * (rx * rx + ry * ry);
+            rdx += w * dx;
+            rdy += w * dy;
+            rterm += w * (rx * dy - ry * dx);
+        }
+        if (sw < 1e-6) return false;
+        double d2 = srr - sry * sry / sw;
+        double det = sw * d2 - srx * srx;
+        if (det < 1e-6) return false;
+        double b2 = rterm + sry * rdx / sw;
+        double ty = (rdy * d2 - srx * b2) / det;
+        double th = (sw * b2 - srx * rdy) / det;
+        double tx = (rdx + sry * th) / sw;
+        out[0] = (float) tx;
+        out[1] = (float) ty;
+        out[2] = (float) th;
+        return true;
     }
 
     private float[] blockMatch(byte[] prevImg, byte[] currImg, int ox, int oy) {
         int bestSad = Integer.MAX_VALUE;
         int bestDx = 0;
         int bestDy = 0;
-        for (int dy = -SEARCH; dy <= SEARCH; dy++) {
-            for (int dx = -SEARCH; dx <= SEARCH; dx++) {
-                int sad = sad(prevImg, currImg, ox, oy, ox + dx, oy + dy, bestSad);
+        for (int dy = -SEARCH; dy <= SEARCH; dy += COARSE_STEP) {
+            int cy = oy + dy;
+            for (int dx = -SEARCH; dx <= SEARCH; dx += COARSE_STEP) {
+                int sad = sadCoarse(prevImg, currImg, ox, oy, ox + dx, cy, bestSad);
                 if (sad < bestSad) {
                     bestSad = sad;
                     bestDx = dx;
@@ -191,16 +275,35 @@ public class MotionTracker {
             }
         }
         if (bestSad == Integer.MAX_VALUE) return null;
-        float fx = subpixel(prevImg, currImg, ox, oy, bestDx, bestDy, bestSad, true);
-        float fy = subpixel(prevImg, currImg, ox, oy, bestDx, bestDy, bestSad, false);
-        return new float[]{bestDx + fx, bestDy + fy, bestSad / (float) (BLOCK * BLOCK)};
+
+        int fullBest = Integer.MAX_VALUE;
+        int fx = bestDx;
+        int fy = bestDy;
+        for (int dy = -REFINE; dy <= REFINE; dy++) {
+            for (int dx = -REFINE; dx <= REFINE; dx++) {
+                int sad = sadFull(prevImg, currImg, ox, oy, ox + bestDx + dx, oy + bestDy + dy, fullBest);
+                if (sad < fullBest) {
+                    fullBest = sad;
+                    fx = bestDx + dx;
+                    fy = bestDy + dy;
+                }
+            }
+        }
+        if (fullBest == Integer.MAX_VALUE) return null;
+
+        float subX = subpixel(prevImg, currImg, ox, oy, fx, fy, fullBest, true);
+        float subY = subpixel(prevImg, currImg, ox, oy, fx, fy, fullBest, false);
+        motion[0] = fx + subX;
+        motion[1] = fy + subY;
+        motion[2] = fullBest / (float) (BLOCK * BLOCK);
+        return motion;
     }
 
-    private float subpixel(byte[] prevImg, byte[] currImg, int ox, int oy,
-                           int dx, int dy, int bestSad, boolean xAxis) {
-        int sadMinus = sad(prevImg, currImg, ox, oy,
+    private static float subpixel(byte[] prevImg, byte[] currImg, int ox, int oy,
+                                  int dx, int dy, int bestSad, boolean xAxis) {
+        int sadMinus = sadFull(prevImg, currImg, ox, oy,
                 ox + dx + (xAxis ? -1 : 0), oy + dy + (xAxis ? 0 : -1), Integer.MAX_VALUE);
-        int sadPlus = sad(prevImg, currImg, ox, oy,
+        int sadPlus = sadFull(prevImg, currImg, ox, oy,
                 ox + dx + (xAxis ? 1 : 0), oy + dy + (xAxis ? 0 : 1), Integer.MAX_VALUE);
         int denom = sadMinus - 2 * bestSad + sadPlus;
         if (denom <= 0) return 0f;
@@ -210,8 +313,24 @@ public class MotionTracker {
         return offset;
     }
 
-    private int sad(byte[] prevImg, byte[] currImg, int prevX, int prevY,
-                    int currX, int currY, int limit) {
+    /** SAD on a 4x4 lattice (every 4th pixel) of the 16x16 block. */
+    private static int sadCoarse(byte[] prevImg, byte[] currImg,
+                                 int prevX, int prevY, int currX, int currY, int limit) {
+        int sum = 0;
+        for (int y = 1; y < BLOCK; y += 4) {
+            int prevRow = (prevY + y) * W + prevX;
+            int currRow = (currY + y) * W + currX;
+            for (int x = 1; x < BLOCK; x += 4) {
+                int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff);
+                sum += d < 0 ? -d : d;
+                if (sum >= limit) return limit;
+            }
+        }
+        return sum;
+    }
+
+    private static int sadFull(byte[] prevImg, byte[] currImg,
+                               int prevX, int prevY, int currX, int currY, int limit) {
         int sum = 0;
         for (int y = 0; y < BLOCK; y++) {
             int prevRow = (prevY + y) * W + prevX;
@@ -219,9 +338,21 @@ public class MotionTracker {
             for (int x = 0; x < BLOCK; x++) {
                 int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff);
                 sum += d < 0 ? -d : d;
-                if (sum >= limit) return sum;
             }
+            if (sum >= limit) return limit;
         }
         return sum;
+    }
+
+    private static float clamp(float v, float max) {
+        if (v > max) return max;
+        if (v < -max) return -max;
+        return v;
+    }
+
+    private static float deadband(float v, float db) {
+        float a = Math.abs(v);
+        if (a <= db) return 0f;
+        return (v > 0f ? 1f : -1f) * (a - db);
     }
 }
