@@ -1,6 +1,5 @@
 package com.visionstab.module;
 
-import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.graphics.ImageFormat;
@@ -48,11 +47,14 @@ public class MainHook implements IXposedHookLoadPackage {
     static final String MODULE_PKG = "com.visionstab.module";
     static final String PREFS_NAME = "visionstab";
     static final String KEY_ENABLED = "enabled";
+    static final String KEY_STRENGTH = "strength";
 
     private GlProxyRenderer renderer;
     private String currentPackage = "";
     private boolean disabledLogged;
     private boolean prefUnreadableLogged;
+    /** Compensation gain 0..1 from the last prefs read, applied to new proxies. */
+    private float pendingStrength = 1f;
     private final Map<Surface, Surface> origToProxy =
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Surface, Surface> proxyToOrig =
@@ -256,6 +258,10 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(implCls, "createCaptureSession", sessionHook);
             XposedBridge.hookAllMethods(implCls, "createCaptureSessionByOutputConfigurations", sessionHook);
             XposedBridge.hookAllMethods(implCls, "createCustomCaptureSession", sessionHook);
+            // High-speed (slow-motion) and reprocessable (YUV round-trip) sessions.
+            XposedBridge.hookAllMethods(implCls, "createConstrainedHighSpeedCaptureSession", sessionHook);
+            XposedBridge.hookAllMethods(implCls, "createReprocessableCaptureSession", sessionHook);
+            XposedBridge.hookAllMethods(implCls, "createReprocessableCaptureSessionByConfigurations", sessionHook);
             log("session hooks installed");
         } catch (Throwable t) {
             log("session hook failed: " + t);
@@ -495,12 +501,15 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * Reads the module's enabled switch. The module UI stores it in a
-     * world-readable preference (LSPosed new XSharedPreferences: the module
-     * declares the xposedsharedprefs meta-data). Any failure falls back to
-     * enabled so a missing/old UI never silently disables stabilization.
+     * Reads the module's enabled switch and strength. The module UI stores
+     * them in a world-readable preference (LSPosed new XSharedPreferences:
+     * the module declares the xposedsharedprefs meta-data). Any failure
+     * falls back to enabled/100% so a missing or old UI never silently
+     * disables stabilization. Side effect: caches the strength for the
+     * proxy being created.
      */
     private boolean moduleEnabled() {
+        pendingStrength = 1f;
         try {
             XSharedPreferences pref = new XSharedPreferences(MODULE_PKG, PREFS_NAME);
             if (!pref.getFile().canRead()) {
@@ -511,6 +520,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 return true;
             }
             pref.reload();
+            int s = pref.getInt(KEY_STRENGTH, 100);
+            if (s < 0) s = 0;
+            if (s > 100) s = 100;
+            pendingStrength = s / 100f;
             return pref.getBoolean(KEY_ENABLED, true);
         } catch (Throwable t) {
             return true;
@@ -555,7 +568,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 + " surfaceFormat=" + surfaceFormat);
         if (renderer == null) {
             renderer = new GlProxyRenderer();
+            renderer.setReleaseListener(this::onProxyReleased);
         }
+        renderer.setStrength(pendingStrength);
         // TikTok's preview consumer expects raw buffer orientation:
         // flip-Y-only copy (no view rotation) for that app only.
         boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
@@ -580,6 +595,40 @@ public class MainHook implements IXposedHookLoadPackage {
         log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix
                 + " trackingCandidate=" + trackingCandidate);
         return proxy.surface;
+    }
+
+    /** GL thread callback: forget every mapping that pointed at this proxy. */
+    private void onProxyReleased(GlProxyRenderer.Proxy proxy) {
+        Surface orig = proxy.target;
+        synchronized (origToProxy) {
+            Surface ps = proxy.surface;
+            if (orig != null && origProxyObj.get(orig) == proxy) {
+                origToProxy.remove(orig);
+                origProxyObj.remove(orig);
+            }
+            if (ps != null) {
+                Surface mapped = proxyToOrig.remove(ps);
+                if (mapped != null && origProxyObj.get(mapped) == proxy) {
+                    origProxyObj.remove(mapped);
+                    origToProxy.remove(mapped);
+                }
+            }
+        }
+        if (orig != null) {
+            // Per-surface caches of a camera session whose output is gone.
+            surfaceFormatCache.remove(orig);
+            previewCache.remove(orig);
+            encoderCache.remove(orig);
+            surfaceSizes.remove(orig);
+            passthrough.remove(orig);
+            synchronized (textureToSurface) {
+                java.util.Iterator<Map.Entry<SurfaceTexture, Surface>> it =
+                        textureToSurface.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (it.next().getValue() == orig) it.remove();
+                }
+            }
+        }
     }
 
     private void log(String msg) {

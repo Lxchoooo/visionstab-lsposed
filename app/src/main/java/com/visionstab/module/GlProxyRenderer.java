@@ -63,6 +63,13 @@ public class GlProxyRenderer {
         public boolean landscape = true;
         public boolean mismatchLogged;
         public float zoomInv = ZOOM_BASE;
+        /** System.nanoTime of the last render call for this proxy. */
+        long lastRenderNanos;
+    }
+
+    /** Notified on the GL thread when a dead proxy is torn down. */
+    public interface ProxyReleaseListener {
+        void onProxyReleased(Proxy proxy);
     }
 
     private static final String TAG = "VisionStab/GL";
@@ -116,6 +123,30 @@ public class GlProxyRenderer {
     // A landscape (sensor-oriented) stream and a portrait (rotated) stream
     // of the same app never share axes, so each class has its own tracker.
     private static final long SOURCE_IDLE_NANOS = 1_500_000_000L;
+    // Dead proxy reaping: a proxy whose target surface is no longer valid
+    // (camera closed) or that failed is released after it stops rendering.
+    private static final long SWEEP_PERIOD_NANOS = 5_000_000_000L;
+    private static final long PROXY_IDLE_RELEASE_NANOS = 2_000_000_000L;
+
+    /** Compensation gain from the module settings, 0..1. */
+    private volatile float strength = 1f;
+    private volatile ProxyReleaseListener releaseListener;
+    private final java.util.ArrayList<Proxy> proxies = new java.util.ArrayList<>();
+    private boolean sweepScheduled;
+    private final int[] deleteTexScratch = new int[1];
+
+    // GL thread; periodically reaps dead proxies even when no proxy renders.
+    private final Runnable sweepTask = new Runnable() {
+        @Override
+        public void run() {
+            sweepProxies(System.nanoTime());
+            if (proxies.isEmpty()) {
+                sweepScheduled = false;
+            } else {
+                handler.postDelayed(this, SWEEP_PERIOD_NANOS);
+            }
+        }
+    };
     private final TrackingState landscapeState = new TrackingState("landscape");
     private final TrackingState portraitState = new TrackingState("portrait");
 
@@ -208,6 +239,11 @@ public class GlProxyRenderer {
                 p.surfaceTexture = st;
                 p.surface = new Surface(st);
                 st.setOnFrameAvailableListener(surfaceTexture -> render(p), handler);
+                proxies.add(p);
+                if (!sweepScheduled) {
+                    sweepScheduled = true;
+                    handler.postDelayed(sweepTask, SWEEP_PERIOD_NANOS);
+                }
                 holder[0] = p;
             } catch (Throwable t) {
                 log("createProxy failed: " + t);
@@ -227,8 +263,91 @@ public class GlProxyRenderer {
         return holder[0];
     }
 
+    /** Sets how much of the tracker's compensation is applied (0..1). */
+    public void setStrength(float s) {
+        if (!(s >= 0f)) s = 0f;
+        if (s > 1f) s = 1f;
+        strength = s;
+    }
+
+    public void setReleaseListener(ProxyReleaseListener l) {
+        releaseListener = l;
+    }
+
+    /**
+     * Frees proxies whose target surface was torn down (camera closed) or
+     * that failed, so long-lived apps do not accumulate EGL surfaces and
+     * textures across camera sessions. GL thread only. A proxy that fails
+     * while its target is still valid is skipped so a live stream that is
+     * merely renegotiating its surface is not torn down mid-session; it is
+     * reaped once the target becomes invalid or it stops rendering.
+     */
+    private void sweepProxies(long now) {
+        java.util.Iterator<Proxy> it = proxies.iterator();
+        while (it.hasNext()) {
+            Proxy q = it.next();
+            boolean targetDead = q.target == null || !q.target.isValid();
+            if (!targetDead) continue;
+            if (now - q.lastRenderNanos < PROXY_IDLE_RELEASE_NANOS) continue;
+            it.remove();
+            releaseProxy(q);
+        }
+    }
+
+    private void releaseProxy(Proxy q) {
+        ProxyReleaseListener l = releaseListener;
+        if (l != null) {
+            try {
+                l.onProxyReleased(q);
+            } catch (Throwable t) {
+                log("release listener failed: " + t);
+            }
+        }
+        if (landscapeState.source == q) {
+            landscapeState.source = null;
+            landscapeState.known = false;
+            landscapeState.s = 0f;
+            landscapeState.t = 0f;
+            landscapeState.rot = 0f;
+        }
+        if (portraitState.source == q) {
+            portraitState.source = null;
+            portraitState.known = false;
+            portraitState.s = 0f;
+            portraitState.t = 0f;
+            portraitState.rot = 0f;
+        }
+        q.isSource = false;
+        try {
+            if (display != null && dummySurface != null && context != null) {
+                EGL14.eglMakeCurrent(display, dummySurface, dummySurface, context);
+            }
+            if (q.eglSurface != null && display != null) {
+                EGL14.eglDestroySurface(display, q.eglSurface);
+                q.eglSurface = null;
+            }
+            if (q.texId != 0) {
+                deleteTexScratch[0] = q.texId;
+                GLES20.glDeleteTextures(1, deleteTexScratch, 0);
+                q.texId = 0;
+            }
+            if (q.surfaceTexture != null) {
+                q.surfaceTexture.setOnFrameAvailableListener((SurfaceTexture.OnFrameAvailableListener) null);
+                q.surfaceTexture.release();
+                q.surfaceTexture = null;
+            }
+            if (q.surface != null) {
+                q.surface.release();
+                q.surface = null;
+            }
+        } catch (Throwable t) {
+            log("releaseProxy failed: " + t);
+        }
+    }
+
     private void render(Proxy p) {
         if (p.failed || initFailed) return;
+        p.lastRenderNanos = System.nanoTime();
         try {
             p.surfaceTexture.updateTexImage();
             if (p.applyFullMatrix) {
@@ -309,9 +428,10 @@ public class GlProxyRenderer {
             float useRot = 0f;
             float targetZoom = ZOOM_BASE;
             if (ts.known) {
-                useS = ts.s;
-                useT = ts.t;
-                useRot = ts.rot;
+                float gain = strength;
+                useS = ts.s * gain;
+                useT = ts.t * gain;
+                useRot = ts.rot * gain;
                 targetZoom = zoomTargetFor(useS, useT, useRot, aspect);
             }
             p.zoomInv = nextZoom(p.zoomInv, targetZoom);
@@ -424,7 +544,8 @@ public class GlProxyRenderer {
             state.known = true;
             if ((++state.logCounter % 90) == 0) {
                 log("comp[" + state.name + "] s=" + state.s + " t=" + state.t + " rot=" + state.rot
-                        + " A=" + aspect);
+                        + " A=" + aspect + " inl=" + state.tracker.lastInliers + "/" + state.tracker.lastBlocks
+                        + " sad=" + state.tracker.lastSad + " gain=" + strength);
             }
         } catch (Throwable t) {
             log("trackFrame failed: " + t);

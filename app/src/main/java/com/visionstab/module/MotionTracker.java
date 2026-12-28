@@ -11,7 +11,12 @@ package com.visionstab.module;
  * full-resolution refinement and a parabola subpixel step). The block
  * displacements are fitted with a rotation-aware weighted least-squares
  * model (dx = tx - th*ry, dy = ty + th*rx), outliers are trimmed once and
- * the model is refitted.
+ * the model is refitted. Flat blocks (low gradient energy) get a small
+ * weight so a featureless sky or wall cannot drag the fit.
+ *
+ * The trajectory is smoothed with a cascade of two EMA stages, which gives
+ * a steeper roll-off than a single EMA at the same pass band: hand shake is
+ * removed more completely while slow pans still pass through.
  *
  * Output (buffer fractions, s right and t down; angle in radians in the
  * same sense):
@@ -46,7 +51,9 @@ public class MotionTracker {
     private static final float MAX_ROT = 0.05f;
     private static final float MAX_STEP_SHIFT = 0.05f;
     private static final float MAX_STEP_ROT = 0.04f;
-    private static final float CUTOFF_HZ = 0.35f;
+    private static final float CUTOFF_HZ = 0.45f;
+    /** Gradient energy (0..255 scale) at which a block reaches half texture weight. */
+    private static final float TEX_HALF = 8f;
     private static final float FADE = 0.8f;
     private static final float DEADBAND_S = 0.0008f;
     private static final float DEADBAND_T = 0.0012f;
@@ -77,14 +84,26 @@ public class MotionTracker {
     private float smoothX;
     private float smoothY;
     private float smoothA;
+    private float smoothX2;
+    private float smoothY2;
+    private float smoothA2;
     private float panSpeed;
     private long lastNanos;
+
+    /** Diagnostics of the last processed frame (GL thread only). */
+    int lastBlocks;
+    int lastInliers;
+    float lastSad;
 
     /** Drops all history and the current compensation (new camera session). */
     public synchronized void reset() {
         hasPrev = false;
         posX = posY = posA = 0f;
         smoothX = smoothY = smoothA = 0f;
+        smoothX2 = smoothY2 = smoothA2 = 0f;
+        lastBlocks = 0;
+        lastInliers = 0;
+        lastSad = 0f;
         panSpeed = 0f;
         lastNanos = 0L;
         motion[0] = motion[1] = motion[2] = 0f;
@@ -130,13 +149,18 @@ public class MotionTracker {
                 dxs[count] = m[0];
                 dys[count] = m[1];
                 sads[count] = m[2];
-                weights[count] = 1f / (1f + m[2] * 0.15f);
+                float tex = blockTexture(prevBuf, cx - HALF, cy - HALF);
+                float tw = tex / (tex + TEX_HALF);
+                weights[count] = tw * tw / (1f + m[2] * 0.15f);
                 rxs[count] = cx - W * 0.5f;
                 rys[count] = cy - H * 0.5f;
                 count++;
             }
         }
         System.arraycopy(gray, 0, prevBuf, 0, gray.length);
+        lastBlocks = count;
+        lastInliers = 0;
+        lastSad = 0f;
         if (count < 8) return fadeOut();
 
         if (!fit(count, false, fit)) return fadeOut();
@@ -158,6 +182,8 @@ public class MotionTracker {
                 inlW += weights[i];
             }
         }
+        lastInliers = inl;
+        lastSad = inlW > 0f ? inlSad / inlW : 0f;
         if (inl < 8 || inl < count * MIN_INLIER_FRACTION) return fadeOut();
         if (inl < count) {
             if (!fit(count, true, fit)) return fadeOut();
@@ -179,6 +205,8 @@ public class MotionTracker {
                 inlSad += weights[i] * sads[i];
                 inlW += weights[i];
             }
+            lastInliers = inl;
+            lastSad = inlW > 0f ? inlSad / inlW : 0f;
             if (inl < 8) return fadeOut();
         }
         if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) return fadeOut();
@@ -199,32 +227,35 @@ public class MotionTracker {
         float alpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * cutoff * dt));
         if (alpha < 0.02f) alpha = 0.02f;
         if (alpha > 0.6f) alpha = 0.6f;
-        float rotCutoff = 0.30f + 0.8f * adapt;
+        float rotCutoff = 0.40f + 0.8f * adapt;
         float rotAlpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * rotCutoff * dt));
         if (rotAlpha < 0.015f) rotAlpha = 0.015f;
         if (rotAlpha > 0.45f) rotAlpha = 0.45f;
-        float prevSmoothX = smoothX;
-        float prevSmoothY = smoothY;
+        float prevSmoothX = smoothX2;
+        float prevSmoothY = smoothY2;
         smoothX += alpha * (posX - smoothX);
         smoothY += alpha * (posY - smoothY);
         smoothA += rotAlpha * (posA - smoothA);
-        float panNow = (float) Math.hypot(smoothX - prevSmoothX, smoothY - prevSmoothY) / dt;
+        smoothX2 += alpha * (smoothX - smoothX2);
+        smoothY2 += alpha * (smoothY - smoothY2);
+        smoothA2 += rotAlpha * (smoothA - smoothA2);
+        float panNow = (float) Math.hypot(smoothX2 - prevSmoothX, smoothY2 - prevSmoothY) / dt;
         panSpeed += 0.08f * (panNow - panSpeed);
         return output();
     }
 
     private float[] output() {
-        motion[0] = deadband(clamp(posX - smoothX, MAX_SHIFT), DEADBAND_S);
-        motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT), DEADBAND_T);
-        motion[2] = deadband(clamp(posA - smoothA, MAX_ROT), DEADBAND_ROT);
+        motion[0] = deadband(clamp(posX - smoothX2, MAX_SHIFT), DEADBAND_S);
+        motion[1] = deadband(clamp(posY - smoothY2, MAX_SHIFT), DEADBAND_T);
+        motion[2] = deadband(clamp(posA - smoothA2, MAX_ROT), DEADBAND_ROT);
         return motion;
     }
 
     /** Eases the pending compensation towards zero after a cut or a gap. */
     private float[] fadeOut() {
-        posX = smoothX + (posX - smoothX) * FADE;
-        posY = smoothY + (posY - smoothY) * FADE;
-        posA = smoothA + (posA - smoothA) * FADE;
+        posX = smoothX2 + (posX - smoothX2) * FADE;
+        posY = smoothY2 + (posY - smoothY2) * FADE;
+        posA = smoothA2 + (posA - smoothA2) * FADE;
         return output();
     }
 
@@ -342,6 +373,28 @@ public class MotionTracker {
             if (sum >= limit) return limit;
         }
         return sum;
+    }
+
+    /**
+     * Mean absolute central gradient over a subsampled 16x16 block of the
+     * reference frame (0..255 scale). Flat surfaces give near-zero values,
+     * textured ones tens; used to down-weight unreliable matches.
+     */
+    private static float blockTexture(byte[] img, int ox, int oy) {
+        int sum = 0;
+        int n = 0;
+        for (int y = 0; y < BLOCK; y += 2) {
+            int row = (oy + y) * W + ox;
+            int row2 = (oy + y + 1) * W + ox;
+            for (int x = 0; x < BLOCK; x += 2) {
+                int a = img[row + x] & 0xff;
+                int gx = (img[row + x + 1] & 0xff) - a;
+                int gy = (img[row2 + x] & 0xff) - a;
+                sum += (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+                n++;
+            }
+        }
+        return sum / (float) n;
     }
 
     private static float clamp(float v, float max) {

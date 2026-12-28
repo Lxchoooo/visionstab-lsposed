@@ -25,6 +25,22 @@ or any Camera2/CameraX app.
       stabilized. The module UI has an on/off switch backed by shared
       preferences read through LSPosed `XSharedPreferences`; it applies to
       camera surfaces created after the change (reopen the camera).
+- [x] Phase 2.1 (0.3.0):
+      - Block weights scaled by reference-block gradient energy, so flat
+        regions (sky, walls) stop pulling the fit.
+      - Trajectory smoothed with a cascade of two EMAs per axis: stronger
+        hand-shake rejection while slow pans still pass through, at a
+        cost of a slightly tighter dynamic crop.
+      - UI strength slider (0-100%, default 100) stored in the same shared
+        preferences; the gain scales shift/rotation before the dynamic
+        zoom is computed. Read when a new camera surface is created.
+      - Extra Camera2 session hooks (constrained high-speed and
+        reprocessable sessions).
+      - Dead proxies (camera closed, target surface invalid) are reaped
+        periodically to avoid leaking EGL surfaces/textures across camera
+        sessions.
+      - Tracker diagnostics (inliers/blocks, mean SAD) in the periodic
+        `VisionStab/GL` log line.
 
 ## Install
 
