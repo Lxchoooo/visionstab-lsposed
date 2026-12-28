@@ -250,8 +250,17 @@ public class MainHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     log("session hook: " + param.method.getName());
-                    for (Object arg : param.args) {
-                        processSessionArg(arg);
+                    for (int i = 0; i < param.args.length; i++) {
+                        Object arg = param.args[i];
+                        if (arg instanceof List) {
+                            try {
+                                param.args[i] = rewireList((List<?>) arg);
+                            } catch (Throwable t) {
+                                log("session list rewire failed: " + t);
+                            }
+                        } else if (arg instanceof SessionConfiguration) {
+                            processSessionArg(arg);
+                        }
                     }
                 }
             };
@@ -276,25 +285,31 @@ public class MainHook implements IXposedHookLoadPackage {
                 for (OutputConfiguration oc : outputs) {
                     processOutputConfiguration(oc);
                 }
-            } else if (arg instanceof List) {
-                @SuppressWarnings("unchecked")
-                List<Object> list = (List<Object>) arg;
-                replaceInList(list);
             }
         } catch (Throwable t) {
             log("processSessionArg failed: " + t);
         }
     }
 
-    private void replaceInList(List<Object> list) {
-        for (int i = 0; i < list.size(); i++) {
-            Object e = list.get(i);
+    /**
+     * Returns a new list with every Surface replaced by its proxy. The
+     * caller's list is left untouched: apps cache the surface list and
+     * replay it when switching cameras or retrying a failed session, and a
+     * mutated list would hand our own proxies back on the next call.
+     */
+    private List<Object> rewireList(List<?> src) {
+        List<Object> copy = new java.util.ArrayList<>(src.size());
+        for (Object e : src) {
             if (e instanceof Surface) {
-                list.set(i, proxyFor((Surface) e));
-            } else if (e instanceof OutputConfiguration) {
-                processOutputConfiguration((OutputConfiguration) e);
+                copy.add(proxyFor((Surface) e));
+            } else {
+                if (e instanceof OutputConfiguration) {
+                    processOutputConfiguration((OutputConfiguration) e);
+                }
+                copy.add(e);
             }
         }
+        return copy;
     }
 
     private void processOutputConfiguration(OutputConfiguration oc) {
@@ -532,6 +547,11 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private Surface proxyFor(Surface original, int widthHint, int heightHint) {
         if (original == null || !original.isValid()) return original;
+        // Idempotence: lists are copied and OutputConfigurations are reused
+        // by apps across sessions (camera switch, retry), so this can be
+        // handed one of our own proxies. Return it as is; wrapping a second
+        // proxy around it would turn the session into a nested chain.
+        if (proxyToOrig.containsKey(original)) return original;
         // A surface that was already swapped keeps its proxy for the whole
         // session, even after the module is switched off, so addTarget and
         // removeTarget stay consistent.

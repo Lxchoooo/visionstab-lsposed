@@ -48,6 +48,21 @@ or any Camera2/CameraX app.
         self-induced jitter well under a pixel.
       - `fails=` counter in the periodic log line (failed matches/fits in
         the last window) to correlate visible blips with tracker dropouts.
+- [x] Phase 2.1.2 (0.3.2):
+      - Zoom follower eases in both directions (`ZOOM_IN_RATE=3.0`,
+        `ZOOM_OUT_RATE=0.9` per second, dt-based) instead of snapping in
+        and creeping back; the part of the shift/rotation the current zoom
+        cannot cover yet is scaled back before sampling (`allowedRot` +
+        `allowedShift`), so edges never clamp and the picture stops pumping
+        during shake. Matching stops entirely at 0% strength.
+      - Frame-cost telemetry appended to the periodic `comp[...]` log line:
+        `glUs=avg/max`, `mtUs=avg/max`, `dtUs` (tracked frame interval).
+        Used to tell readback/GPU sync cost from block-matching cost on
+        the device before choosing further optimisations.
+      - Session hooks no longer mutate the caller's `List<Surface>`; a
+        rewritten copy is passed to Camera2. `proxyFor` is idempotent for
+        surfaces that are already proxies (reused OutputConfigurations and
+        retried sessions no longer get a nested proxy chain).
 
 ## Install
 

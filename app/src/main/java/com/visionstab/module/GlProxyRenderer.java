@@ -78,8 +78,14 @@ public class GlProxyRenderer {
     private static final float ZOOM_BASE = 0.95f;
     /** Hard lower bound for zoomInv (1/1.25). */
     private static final float ZOOM_MIN = 0.80f;
-    /** Per-frame zoom-out rate; zoom-in is immediate to keep coverage. */
-    private static final float ZOOM_OUT_RATE = 0.04f;
+    /**
+     * Zoom follower rates, 1/s. Both directions are eased: coverage is
+     * guaranteed by allowedShift(), so zoom never snaps in on a transient
+     * spike and then creeps back (the old instant-in / slow-out policy made
+     * the picture pump during normal handheld shake).
+     */
+    private static final float ZOOM_IN_RATE = 3.0f;
+    private static final float ZOOM_OUT_RATE = 0.9f;
 
     private final HandlerThread thread;
     private final Handler handler;
@@ -159,10 +165,17 @@ public class GlProxyRenderer {
         float t;
         float rot;
         float aspect = 1f;
-        /** System.nanoTime of the last processed frame, 0 if none. */
+        /** System.nanoTime of the last rendered frame, 0 if none. */
         long lastFrameNanos;
         int logCounter;
         int lastFailSeen;
+        // Per-window timings for the periodic log line.
+        long glNanosSum;
+        long glNanosMax;
+        long matchNanosSum;
+        long matchNanosMax;
+        long windowStartNanos;
+        int perfFrames;
 
         TrackingState(String name) {
             this.name = name;
@@ -176,6 +189,12 @@ public class GlProxyRenderer {
             rot = 0f;
             lastFrameNanos = 0L;
             lastFailSeen = 0;
+            glNanosSum = 0L;
+            glNanosMax = 0L;
+            matchNanosSum = 0L;
+            matchNanosMax = 0L;
+            windowStartNanos = 0L;
+            perfFrames = 0;
         }
     }
 
@@ -349,7 +368,9 @@ public class GlProxyRenderer {
 
     private void render(Proxy p) {
         if (p.failed || initFailed) return;
-        p.lastRenderNanos = System.nanoTime();
+        long now = System.nanoTime();
+        long prevRender = p.lastRenderNanos;
+        p.lastRenderNanos = now;
         try {
             p.surfaceTexture.updateTexImage();
             if (p.applyFullMatrix) {
@@ -403,7 +424,6 @@ public class GlProxyRenderer {
             }
 
             TrackingState ts = p.landscape ? landscapeState : portraitState;
-            long now = System.nanoTime();
             boolean idle = ts.source == null || ts.source.failed
                     || (ts.lastFrameNanos != 0L && now - ts.lastFrameNanos > SOURCE_IDLE_NANOS);
             if (p.trackingCandidate && ts.source != p && idle) {
@@ -436,7 +456,28 @@ public class GlProxyRenderer {
                 useRot = ts.rot * gain;
                 targetZoom = zoomTargetFor(useS, useT, useRot, aspect);
             }
-            p.zoomInv = nextZoom(p.zoomInv, targetZoom);
+            float dtSec = prevRender == 0L ? 1f / 30f : (now - prevRender) / 1e9f;
+            p.zoomInv = nextZoom(p.zoomInv, targetZoom, dtSec);
+            // Whatever the current zoom cannot cover yet is scaled back
+            // instead of left to clamp after sampling: the follower catches
+            // up over a few frames without a pop, and no edge is smeared.
+            float allowR = allowedRot(p.zoomInv, aspect);
+            if (useRot != 0f && Math.abs(useRot) > allowR) {
+                float f = allowR / Math.abs(useRot);
+                useS *= f;
+                useT *= f;
+                useRot *= f;
+            }
+            float allowS = allowedShift(p.zoomInv, useRot, aspect, true);
+            float allowT = allowedShift(p.zoomInv, useRot, aspect, false);
+            float fit = 1f;
+            if (useS != 0f && Math.abs(useS) > allowS) fit = Math.min(fit, allowS / Math.abs(useS));
+            if (useT != 0f && Math.abs(useT) > allowT) fit = Math.min(fit, allowT / Math.abs(useT));
+            if (fit < 1f) {
+                useS *= fit;
+                useT *= fit;
+                useRot *= fit;
+            }
 
             GLES20.glViewport(0, 0, w, h);
             GLES20.glClearColor(0f, 0f, 0f, 1f);
@@ -507,7 +548,9 @@ public class GlProxyRenderer {
         // every candidate proxy would keep re-claiming the source slot.
         state.lastFrameNanos = nowNanos;
         if (trackFbo == 0 || grayProgram == 0) return;
+        if (strength <= 0f) return;
         try {
+            long glStart = System.nanoTime();
             float aspect = p.aspect > 0f ? p.aspect : 1f;
             float fboAspect = (float) MotionTracker.W / (float) MotionTracker.H;
             float fx = 1f;
@@ -537,7 +580,17 @@ public class GlProxyRenderer {
             toGrayFlipped(rgbaScratch, grayScratch);
             long stamp = p.surfaceTexture.getTimestamp();
             if (stamp <= 0L) stamp = nowNanos;
+            long glEnd = System.nanoTime();
             float[] comp = state.tracker.process(grayScratch, stamp, fx, fy);
+            long matchEnd = System.nanoTime();
+            long glNs = glEnd - glStart;
+            long matchNs = matchEnd - glEnd;
+            state.glNanosSum += glNs;
+            if (glNs > state.glNanosMax) state.glNanosMax = glNs;
+            state.matchNanosSum += matchNs;
+            if (matchNs > state.matchNanosMax) state.matchNanosMax = matchNs;
+            state.perfFrames++;
+            if (state.windowStartNanos == 0L) state.windowStartNanos = nowNanos;
             if (comp == null) return;
             state.s = comp[0];
             state.t = comp[1];
@@ -547,9 +600,20 @@ public class GlProxyRenderer {
             if ((++state.logCounter % 90) == 0) {
                 int fails = state.tracker.failCount - state.lastFailSeen;
                 state.lastFailSeen = state.tracker.failCount;
+                int pf = Math.max(state.perfFrames, 1);
+                long spanNs = Math.max(nowNanos - state.windowStartNanos, 1L);
                 log("comp[" + state.name + "] s=" + state.s + " t=" + state.t + " rot=" + state.rot
                         + " A=" + aspect + " inl=" + state.tracker.lastInliers + "/" + state.tracker.lastBlocks
-                        + " sad=" + state.tracker.lastSad + " gain=" + strength + " fails=" + fails);
+                        + " sad=" + state.tracker.lastSad + " gain=" + strength + " fails=" + fails
+                        + " glUs=" + (state.glNanosSum / pf / 1000L) + "/" + (state.glNanosMax / 1000L)
+                        + " mtUs=" + (state.matchNanosSum / pf / 1000L) + "/" + (state.matchNanosMax / 1000L)
+                        + " dtUs=" + (spanNs / pf / 1000L));
+                state.glNanosSum = 0L;
+                state.glNanosMax = 0L;
+                state.matchNanosSum = 0L;
+                state.matchNanosMax = 0L;
+                state.windowStartNanos = 0L;
+                state.perfFrames = 0;
             }
         } catch (Throwable t) {
             log("trackFrame failed: " + t);
@@ -579,12 +643,42 @@ public class GlProxyRenderer {
         return target;
     }
 
-    /** Zoom in immediately when needed for coverage, ease out otherwise. */
-    static float nextZoom(float current, float target) {
+    /** Largest |shift| along s (horizontal) or t the zoom/rotation can sample. */
+    static float allowedShift(float zoomInv, float rot, float aspect, boolean horizontal) {
+        if (!(aspect > 0f)) aspect = 1f;
+        float sa = Math.abs((float) Math.sin(rot));
+        float ca = Math.abs((float) Math.cos(rot));
+        float d = horizontal ? (ca + sa / aspect) : (sa * aspect + ca);
+        float v = 0.5f * (1f - zoomInv * d) * 0.99f;
+        return v > 0f ? v : 0f;
+    }
+
+    /**
+     * Largest |rotation| the given zoom can sample at aspect A: the worst
+     * corner extends by 0.5*zoom*(|sin|*A + |cos|) along t (A >= 1), which
+     * must stay below 0.495. Solved as A*sin(r) + cos(r) <= 0.99/zoom.
+     */
+    static float allowedRot(float zoomInv, float aspect) {
+        if (!(aspect > 0f)) aspect = 1f;
+        if (aspect < 1f) aspect = 1f / aspect;
+        float r = (float) Math.sqrt(aspect * aspect + 1f);
+        float ratio = 0.99f / (zoomInv * r);
+        if (!(ratio < 1f)) return 0.5f;
+        float phi = (float) Math.atan2(1f, aspect);
+        float v = (float) Math.asin(ratio) - phi;
+        return v > 0f ? v : 0f;
+    }
+
+    /** Eases zoomInv toward target; frame-rate independent via dtSec. */
+    static float nextZoom(float current, float target, float dtSec) {
         if (!(current > 0f)) current = ZOOM_BASE;
-        if (target < current) return target;
-        float v = current + ZOOM_OUT_RATE * (target - current);
+        if (!(dtSec > 0f)) dtSec = 1f / 30f;
+        if (dtSec > 0.1f) dtSec = 0.1f;
+        float rate = target < current ? ZOOM_IN_RATE : ZOOM_OUT_RATE;
+        float k = 1f - (float) Math.exp(-rate * dtSec);
+        float v = current + k * (target - current);
         if (v > ZOOM_BASE) v = ZOOM_BASE;
+        if (v < ZOOM_MIN) v = ZOOM_MIN;
         return v;
     }
 

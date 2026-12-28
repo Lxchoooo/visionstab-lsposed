@@ -40,6 +40,8 @@ public class MotionTracker {
     // 7x4 block centres, symmetric about the frame centre so the rotation
     // term of the fit is not biased by an off-centre sample cloud. Every
     // centre keeps a HALF+SEARCH+REFINE+1 = 23 px rim inside the frame.
+    // (A 20-block / 3 px coarse variant ran ~25% faster but doubled the
+    // rotation noise on static scenes: not worth the stability.)
     private static final int GRID_START_X = 28;
     private static final int GRID_STEP_X = 44;
     private static final int GRID_END_X = 292;
