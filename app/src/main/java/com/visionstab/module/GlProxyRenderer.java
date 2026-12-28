@@ -83,15 +83,16 @@ public class GlProxyRenderer {
     /** Hard lower bound for zoomInv (1/1.25). */
     private static final float ZOOM_MIN = 0.80f;
     /**
-     * Zoom-in is immediate: the crop needed to cover the current shift and
-     * rotation is applied on the same frame, so compensation is never
-     * clipped and never lags behind the shake. 0.3.2/0.3.3 eased it in
-     * (3/s, then 15/s) and clamped shift/rotation to the available crop:
-     * on MotoCam that read as weaker stabilization plus jerky catch-up.
-     * Zoom-out is eased at ~1.2/s (0.3.1 used 4% per frame at 30 fps) so
-     * the crop relaxes smoothly instead of pumping when the shake stops.
+     * Zoom-in is immediate (0.3.0/0.3.1 semantics): the crop needed to
+     * cover the current shift and rotation is applied on the same frame,
+     * so compensation is never clipped and never lags behind the shake.
+     * 0.3.2/0.3.3 eased it in (3/s, then 15/s) and clamped shift/rotation
+     * to the available crop: on MotoCam that read as weaker stabilization
+     * plus jerky catch-up. Zoom-out is the same follower 0.3.0/0.3.1 had
+     * — 4% of the gap per frame at 30 fps — expressed per second so it
+     * holds at any frame rate: -ln(0.96) * 30 = 1.2246/s.
      */
-    private static final float ZOOM_OUT_RATE = 1.2f;
+    private static final float ZOOM_OUT_RATE = 1.2246f;
 
     private final HandlerThread thread;
     private final Handler handler;
@@ -538,26 +539,12 @@ public class GlProxyRenderer {
             }
             float dtSec = prevRender == 0L ? 1f / 30f : (now - prevRender) / 1e9f;
             p.zoomInv = nextZoom(p.zoomInv, targetZoom, dtSec);
-            // Whatever the current zoom cannot cover yet is scaled back
-            // instead of left to clamp after sampling: the follower catches
-            // up over a few frames without a pop, and no edge is smeared.
-            float allowR = allowedRot(p.zoomInv, aspect);
-            if (useRot != 0f && Math.abs(useRot) > allowR) {
-                float f = allowR / Math.abs(useRot);
-                useS *= f;
-                useT *= f;
-                useRot *= f;
-            }
-            float allowS = allowedShift(p.zoomInv, useRot, aspect, true);
-            float allowT = allowedShift(p.zoomInv, useRot, aspect, false);
-            float fit = 1f;
-            if (useS != 0f && Math.abs(useS) > allowS) fit = Math.min(fit, allowS / Math.abs(useS));
-            if (useT != 0f && Math.abs(useT) > allowT) fit = Math.min(fit, allowT / Math.abs(useT));
-            if (fit < 1f) {
-                useS *= fit;
-                useT *= fit;
-                useRot *= fit;
-            }
+            // Zoom-in is immediate and zoomTargetFor() covers useS/useT/useRot
+            // with a 1% margin at the current aspect, so the sampled region is
+            // always inside the buffer and no secondary clamp is applied here.
+            // (0.3.2-0.3.4 scaled the compensation down to the available crop;
+            // that only belonged to the eased zoom-in and read as weaker
+            // stabilization on MotoCam.)
 
             GLES20.glViewport(0, 0, w, h);
             GLES20.glClearColor(0f, 0f, 0f, 1f);
@@ -726,32 +713,6 @@ public class GlProxyRenderer {
         if (target < ZOOM_MIN) target = ZOOM_MIN;
         if (target > ZOOM_BASE) target = ZOOM_BASE;
         return target;
-    }
-
-    /** Largest |shift| along s (horizontal) or t the zoom/rotation can sample. */
-    static float allowedShift(float zoomInv, float rot, float aspect, boolean horizontal) {
-        if (!(aspect > 0f)) aspect = 1f;
-        float sa = Math.abs((float) Math.sin(rot));
-        float ca = Math.abs((float) Math.cos(rot));
-        float d = horizontal ? (ca + sa / aspect) : (sa * aspect + ca);
-        float v = 0.5f * (1f - zoomInv * d) * 0.99f;
-        return v > 0f ? v : 0f;
-    }
-
-    /**
-     * Largest |rotation| the given zoom can sample at aspect A: the worst
-     * corner extends by 0.5*zoom*(|sin|*A + |cos|) along t (A >= 1), which
-     * must stay below 0.495. Solved as A*sin(r) + cos(r) <= 0.99/zoom.
-     */
-    static float allowedRot(float zoomInv, float aspect) {
-        if (!(aspect > 0f)) aspect = 1f;
-        if (aspect < 1f) aspect = 1f / aspect;
-        float r = (float) Math.sqrt(aspect * aspect + 1f);
-        float ratio = 0.99f / (zoomInv * r);
-        if (!(ratio < 1f)) return 0.5f;
-        float phi = (float) Math.atan2(1f, aspect);
-        float v = (float) Math.asin(ratio) - phi;
-        return v > 0f ? v : 0f;
     }
 
     /**

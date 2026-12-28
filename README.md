@@ -115,6 +115,39 @@ or any Camera2/CameraX app.
         that read as "estabiliza menos" plus jerks/catch-up. Local sim:
         shake residual 0.41/0.11 px, rotation 0.00045 rad, 0 coverage
         clamps.
+- [x] Phase 2.1.5 (0.3.5):
+      - **MotoCam regression traced to the 0.3.1 deadband halving.**
+        User report on 0.3.4: WhatsApp flips fine, MotoCam "se desestabiliza
+        más" than the previous evening's build (0.3.0). Between 0.3.0 and
+        0.3.4 the only persistent difference in the stabilization path is
+        the output deadband (0.0008/0.0012/0.0010 -> 0.0004/0.0006/0.0005);
+        zoom policy is back to 0.3.0 semantics and the rest is EGL/surface
+        lifecycle. MotoCam's preview runs noisy (6-90 failed matches per
+        window, 0-22/28 inliers), and below the tracker noise floor the
+        smaller deadband leaks sign-alternating noise that reads as
+        constant trembling. Deadbands restored to 0.3.0 values.
+      - Stabilization path is now 0.3.0 byte-for-byte in behaviour
+        (`MotionTracker` identical except the `failCount` tally);
+        `GlProxyRenderer` keeps the 0.3.4 WhatsApp/EGL fixes (sweep in ms,
+        stale-proxy release, per-frame EGL retry) and makes the 0.3.0
+        zoom-out follower (4% of the gap per frame at 30 fps) dt-based:
+        `-ln(0.96) * 30 = 1.2246/s`. Zoom-in stays immediate, and the
+        0.3.2-0.3.4 secondary clamp is gone with it.
+      - Two "improvements" were tried locally and rejected on metrics:
+        `SEARCH=16` px (to catch stronger shake) quadrupled failed frames
+        in `SimStab fast` (12 vs 3 of 180) and nearly doubled residual
+        rotation (0.0018 vs 0.0009 rad) by picking false matches on
+        self-similar texture; holding the last compensation for 2 failed
+        frames did not reduce fails and raised the peak compensation jump
+        in the heavy-noise burst probe (5.96 vs 5.59 px).
+      - Local numbers (320x180 sims, 0.3.5 vs 0.3.4): heavy-noise comp
+        RMS 10 sigma: 0.028/0.016 px, rot 0.00033 vs 0.065/0.038 px, rot
+        0.00054; flat-sky probe no longer invents t/rot compensation
+        (0/0.0000 vs -0.00012/0.00051); compensation jump RMS slightly
+        lower (2.33/1.47 vs 2.35/1.48 px); clean-shake residual 0.44/0.20
+        px, rot 0.00107 vs 0.43/0.18 px, rot 0.00066. `TrackerChecks`
+        ALL PASS.
+      - `failCount` kept for the periodic `fails=` log field.
 
 ## Install
 

@@ -33,6 +33,11 @@ public class MotionTracker {
     static final int H = 180;
     private static final int BLOCK = 16;
     private static final int HALF = BLOCK / 2;
+    // 12 px at 320x180 = 3.75% of frame width per frame. A 16 px search was
+    // tried for 0.3.5 and rejected: in SimStab "fast" it quadrupled the
+    // failed frames (12 vs 3 of 180) and nearly doubled the residual
+    // rotation (0.0018 vs 0.0009 rad) because wider coarse search picks
+    // false correspondences on self-similar texture.
     private static final int SEARCH = 12;
     private static final int REFINE = 2;
     private static final int COARSE_STEP = 2;
@@ -59,13 +64,14 @@ public class MotionTracker {
     private static final float FADE = 0.8f;
     // Output deadbands: residual shake below these magnitudes is left
     // uncompensated so tracker noise on a still shot is not itself applied.
-    // Halved in 0.3.1: the previous values (0.0008/0.0012/0.0010) left up
-    // to ~1.5-2 px of visible micro-jitter at 1080p, especially the
-    // rotation term at the frame corners (~1.1 px). Static-scene noise
-    // tests still keep self-induced jitter under ~0.4 px at heavy noise.
-    private static final float DEADBAND_S = 0.0004f;
-    private static final float DEADBAND_T = 0.0006f;
-    private static final float DEADBAND_ROT = 0.0005f;
+    // These are the 0.3.0 values. 0.3.1 halved them (0.0004/0.0006/0.0005)
+    // and every build from 0.3.1 to 0.3.4 was reported on MotoCam as
+    // "estabiliza menos / se desestabiliza más": below the tracker noise
+    // floor the soft deadband leaks sign-alternating noise that reads as
+    // constant trembling. Keep 0.3.0 here.
+    private static final float DEADBAND_S = 0.0008f;
+    private static final float DEADBAND_T = 0.0012f;
+    private static final float DEADBAND_ROT = 0.0010f;
     private static final float MAX_SAD_PER_PIXEL = 20f;
     private static final float INLIER_PX = 1.5f;
     private static final float GAP_DT = 0.5f;
