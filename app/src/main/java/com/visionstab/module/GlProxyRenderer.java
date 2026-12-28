@@ -162,6 +162,7 @@ public class GlProxyRenderer {
         /** System.nanoTime of the last processed frame, 0 if none. */
         long lastFrameNanos;
         int logCounter;
+        int lastFailSeen;
 
         TrackingState(String name) {
             this.name = name;
@@ -174,6 +175,7 @@ public class GlProxyRenderer {
             t = 0f;
             rot = 0f;
             lastFrameNanos = 0L;
+            lastFailSeen = 0;
         }
     }
 
@@ -543,9 +545,11 @@ public class GlProxyRenderer {
             state.aspect = aspect;
             state.known = true;
             if ((++state.logCounter % 90) == 0) {
+                int fails = state.tracker.failCount - state.lastFailSeen;
+                state.lastFailSeen = state.tracker.failCount;
                 log("comp[" + state.name + "] s=" + state.s + " t=" + state.t + " rot=" + state.rot
                         + " A=" + aspect + " inl=" + state.tracker.lastInliers + "/" + state.tracker.lastBlocks
-                        + " sad=" + state.tracker.lastSad + " gain=" + strength);
+                        + " sad=" + state.tracker.lastSad + " gain=" + strength + " fails=" + fails);
             }
         } catch (Throwable t) {
             log("trackFrame failed: " + t);

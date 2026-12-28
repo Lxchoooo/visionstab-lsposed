@@ -148,7 +148,7 @@ public class MainActivity extends Activity {
 
     private void updateStatus() {
         if (status == null) return;
-        String version = "0.3.0";
+        String version = "0.3.1";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Throwable ignored) {

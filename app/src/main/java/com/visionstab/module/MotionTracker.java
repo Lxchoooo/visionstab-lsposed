@@ -55,9 +55,15 @@ public class MotionTracker {
     /** Gradient energy (0..255 scale) at which a block reaches half texture weight. */
     private static final float TEX_HALF = 8f;
     private static final float FADE = 0.8f;
-    private static final float DEADBAND_S = 0.0008f;
-    private static final float DEADBAND_T = 0.0012f;
-    private static final float DEADBAND_ROT = 0.0010f;
+    // Output deadbands: residual shake below these magnitudes is left
+    // uncompensated so tracker noise on a still shot is not itself applied.
+    // Halved in 0.3.1: the previous values (0.0008/0.0012/0.0010) left up
+    // to ~1.5-2 px of visible micro-jitter at 1080p, especially the
+    // rotation term at the frame corners (~1.1 px). Static-scene noise
+    // tests still keep self-induced jitter under ~0.4 px at heavy noise.
+    private static final float DEADBAND_S = 0.0004f;
+    private static final float DEADBAND_T = 0.0006f;
+    private static final float DEADBAND_ROT = 0.0005f;
     private static final float MAX_SAD_PER_PIXEL = 20f;
     private static final float INLIER_PX = 1.5f;
     private static final float GAP_DT = 0.5f;
@@ -94,6 +100,8 @@ public class MotionTracker {
     int lastBlocks;
     int lastInliers;
     float lastSad;
+    /** Frames that failed matching/fit and eased out, since reset. */
+    int failCount;
 
     /** Drops all history and the current compensation (new camera session). */
     public synchronized void reset() {
@@ -104,6 +112,7 @@ public class MotionTracker {
         lastBlocks = 0;
         lastInliers = 0;
         lastSad = 0f;
+        failCount = 0;
         panSpeed = 0f;
         lastNanos = 0L;
         motion[0] = motion[1] = motion[2] = 0f;
@@ -161,9 +170,9 @@ public class MotionTracker {
         lastBlocks = count;
         lastInliers = 0;
         lastSad = 0f;
-        if (count < 8) return fadeOut();
+        if (count < 8) { failCount++; return fadeOut(); }
 
-        if (!fit(count, false, fit)) return fadeOut();
+        if (!fit(count, false, fit)) { failCount++; return fadeOut(); }
         float tx = fit[0];
         float ty = fit[1];
         float th = fit[2];
@@ -184,9 +193,9 @@ public class MotionTracker {
         }
         lastInliers = inl;
         lastSad = inlW > 0f ? inlSad / inlW : 0f;
-        if (inl < 8 || inl < count * MIN_INLIER_FRACTION) return fadeOut();
+        if (inl < 8 || inl < count * MIN_INLIER_FRACTION) { failCount++; return fadeOut(); }
         if (inl < count) {
-            if (!fit(count, true, fit)) return fadeOut();
+            if (!fit(count, true, fit)) { failCount++; return fadeOut(); }
             tx = fit[0];
             ty = fit[1];
             th = fit[2];
@@ -207,9 +216,9 @@ public class MotionTracker {
             }
             lastInliers = inl;
             lastSad = inlW > 0f ? inlSad / inlW : 0f;
-            if (inl < 8) return fadeOut();
+            if (inl < 8) { failCount++; return fadeOut(); }
         }
-        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) return fadeOut();
+        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) { failCount++; return fadeOut(); }
 
         float dS = clamp(tx / W * cropFx, MAX_STEP_SHIFT);
         float dT = clamp(ty / H * cropFy, MAX_STEP_SHIFT);

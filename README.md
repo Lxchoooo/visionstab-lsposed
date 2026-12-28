@@ -41,6 +41,13 @@ or any Camera2/CameraX app.
         sessions.
       - Tracker diagnostics (inliers/blocks, mean SAD) in the periodic
         `VisionStab/GL` log line.
+- [x] Phase 2.1.1 (0.3.1):
+      - Output deadbands halved (shift 0.0004/0.0006, rotation 0.0005 rad):
+        cuts the residual corner micro-jitter (~1.1 px at 1080p from the
+        old rotation deadband) while static-scene noise tests keep
+        self-induced jitter well under a pixel.
+      - `fails=` counter in the periodic log line (failed matches/fits in
+        the last window) to correlate visible blips with tracker dropouts.
 
 ## Install
 
