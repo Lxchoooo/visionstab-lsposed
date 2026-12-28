@@ -149,6 +149,39 @@ or any Camera2/CameraX app.
         ALL PASS.
       - `failCount` kept for the periodic `fails=` log field.
 
+- [x] Phase 2.1.6 (0.3.6):
+      - Tracker: Huber IRLS on the rigid fit (`HUBER_PX=1.0`,
+        `HUBER_FLOOR=0.10`, 5 passes), motion-adaptive inlier radius (1.5
+        to 2.5 px over a 4 px motion span, rotation counted at the 160 px
+        half-diagonal) and a relaxed inlier floor (0.35 -> 0.28). On the
+        two MotoCam clips the replay failure rate falls from 461/664 (69%)
+        to 122/664 (18%) and from 259/847 (31%) to 142/847 (17%); mean
+        inliers 6.7 -> 12.3 and 14.9 -> 17.7; `RideProbe` at k=1.3 goes
+        from 21 failed frames (cut 37/47/60%) to 0 (53/63/77%).
+      - Zoom-in is eased at 3/s (`ZOOM_IN_RATE`) instead of snapping;
+        both directions share the same exponential follower. While the
+        zoom catches up, `coverageFit()` scales the applied shift/rotation
+        back along the same ray just enough to keep the sampled region
+        inside the buffer within `COVERAGE_EPS=0.004` (~5 px of clamped
+        border at 1280 px on the worst transition frame, ~1 px mean)
+        instead of leaving a hard clamp.
+      - Local policy probe (Ride k=1.0, 30 fps), 0.3.6 vs 0.3.5: zoom step
+        per frame max 0.0070 vs 0.0389, total zoom travel 0.29 vs 0.56,
+        zoom min 0.865 vs 0.829, 0 vs 3 failed frames; shake-band residual
+        1.98/1.31/0.0033 vs 1.98/1.15/0.0033 (the trim gives back ~5
+        points of y cut while the eased zoom catches up; x and rotation
+        unchanged). At k=1.3: 0 vs 21 failed frames, cut 52/58/73% vs
+        37/47/60%. On the 0.3.5 clip applied zoom maxStep 0.0823 -> 0.0092
+        and rmsStep 0.0076 -> 0.0023; on the 0.3.4 clip 0.0556 -> 0.0137
+        and 0.0053 -> 0.0019.
+      - A 4-DOF similarity fit (scale) in the tracker was measured and
+        kept out: it saved some replay frames but introduced a systematic
+        rotation bias on flat scenes (FlatProbe rot -0.0007..-0.0020 rad)
+        and left the heavy-noise floor higher; the IRLS rigid tracker has
+        zero bias there. `TrackerChecks` ALL PASS (new checks: eased
+        zoom-in, dt equivalence on both directions, min clamp, coverage
+        trim fits the crop).
+
 ## Install
 
 1. Install LSPosed (Magisk).

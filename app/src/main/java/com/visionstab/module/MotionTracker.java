@@ -10,9 +10,11 @@ package com.visionstab.module;
  * Each frame is matched coarse-to-fine (subsampled SAD over +-SEARCH, then
  * full-resolution refinement and a parabola subpixel step). The block
  * displacements are fitted with a rotation-aware weighted least-squares
- * model (dx = tx - th*ry, dy = ty + th*rx), outliers are trimmed once and
- * the model is refitted. Flat blocks (low gradient energy) get a small
- * weight so a featureless sky or wall cannot drag the fit.
+ * model (dx = tx - th*ry, dy = ty + th*rx): first with 5 Huber IRLS passes
+ * so blur/shutter/zoom-parallax outliers cannot drag the model, then the
+ * inliers are re-selected with a motion-adaptive radius (1.5 to 2.5 px) and
+ * refitted. Flat blocks (low gradient energy) get a small weight so a
+ * featureless sky or wall cannot drag the fit.
  *
  * The trajectory is smoothed with a cascade of two EMA stages, which gives
  * a steeper roll-off than a single EMA at the same pass band: hand shake is
@@ -73,9 +75,25 @@ public class MotionTracker {
     private static final float DEADBAND_T = 0.0012f;
     private static final float DEADBAND_ROT = 0.0010f;
     private static final float MAX_SAD_PER_PIXEL = 20f;
+    // Inlier radius grows with the fitted motion: near rest the tight gate
+    // rejects sensor noise, in fast motion / blur / depth expansion the
+    // blocks really land up to INLIER_MAX_PX off the rigid model. 0.3.5 kept
+    // 1.5 px and a 0.35 floor, which threw away most of a fast or zoomy
+    // frame; the 0.28 floor is safe because the IRLS fit below rejects the
+    // outliers instead of averaging them in.
     private static final float INLIER_PX = 1.5f;
+    private static final float INLIER_MAX_PX = 2.5f;
+    private static final float INLIER_SPAN = 4.0f;
     private static final float GAP_DT = 0.5f;
-    private static final float MIN_INLIER_FRACTION = 0.35f;
+    private static final float MIN_INLIER_FRACTION = 0.28f;
+    // Huber IRLS on the rigid fit: residuals above HUBER_PX get weight
+    // HUBER_PX / r, floored at HUBER_FLOOR so a few bad blocks cannot
+    // dominate either. Plain LS let blur / rolling-shutter / zoom-parallax
+    // blocks drag the model in 0.3.5; on the two MotoCam clips IRLS cut
+    // replay failures 69% -> 18% and 31% -> 17% with no FlatProbe bias.
+    private static final float HUBER_PX = 1.0f;
+    private static final float HUBER_FLOOR = 0.10f;
+    private static final int HUBER_PASSES = 5;
 
     private final byte[] prevBuf = new byte[W * H];
     private final float[] dxs = new float[MAX_BLOCKS];
@@ -87,6 +105,8 @@ public class MotionTracker {
     private final boolean[] inlier = new boolean[MAX_BLOCKS];
     private final float[] motion = new float[3];
     private final float[] fit = new float[3];
+    private final float[] rw = new float[MAX_BLOCKS];
+    private final float[] rr = new float[MAX_BLOCKS];
 
     private boolean hasPrev;
     private float cropFx = 1f;
@@ -180,11 +200,31 @@ public class MotionTracker {
         lastSad = 0f;
         if (count < 8) { failCount++; return fadeOut(); }
 
+        for (int i = 0; i < count; i++) rw[i] = 1f;
         if (!fit(count, false, fit)) { failCount++; return fadeOut(); }
+        for (int pass = 0; pass < HUBER_PASSES; pass++) {
+            for (int i = 0; i < count; i++) {
+                float ex = dxs[i] - (fit[0] - fit[2] * rys[i]);
+                float ey = dys[i] - (fit[1] + fit[2] * rxs[i]);
+                rr[i] = (float) Math.sqrt(ex * ex + ey * ey);
+            }
+            for (int i = 0; i < count; i++) {
+                float r = rr[i];
+                rw[i] = r > HUBER_PX ? Math.max(HUBER_FLOOR, HUBER_PX / r) : 1f;
+            }
+            if (!fit(count, false, fit)) break;
+        }
+        // Expected landing error scales with the fitted motion; rotation
+        // counts at the 160 px half-diagonal of the 320x180 frame.
+        float mag = Math.max(Math.abs(fit[0]),
+                Math.max(Math.abs(fit[1]), 160f * Math.abs(fit[2])));
+        float grow = (mag - 1.0f) / INLIER_SPAN;
+        if (grow < 0f) grow = 0f; else if (grow > 1f) grow = 1f;
+        float inlierPx = INLIER_PX + (INLIER_MAX_PX - INLIER_PX) * grow;
+        float limit2 = inlierPx * inlierPx;
         float tx = fit[0];
         float ty = fit[1];
         float th = fit[2];
-        float limit2 = INLIER_PX * INLIER_PX;
         int inl = 0;
         float inlSad = 0f;
         float inlW = 0f;
@@ -203,6 +243,9 @@ public class MotionTracker {
         lastSad = inlW > 0f ? inlSad / inlW : 0f;
         if (inl < 8 || inl < count * MIN_INLIER_FRACTION) { failCount++; return fadeOut(); }
         if (inl < count) {
+            // Final fit is plain LS on the inliers: after trimming there is
+            // no Huber bias left to compensate for.
+            for (int i = 0; i < count; i++) rw[i] = 1f;
             if (!fit(count, true, fit)) { failCount++; return fadeOut(); }
             tx = fit[0];
             ty = fit[1];
@@ -280,7 +323,7 @@ public class MotionTracker {
         double sw = 0, srx = 0, sry = 0, srr = 0, rdx = 0, rdy = 0, rterm = 0;
         for (int i = 0; i < count; i++) {
             if (useInliers && !inlier[i]) continue;
-            double w = weights[i];
+            double w = weights[i] * rw[i];
             double rx = rxs[i];
             double ry = rys[i];
             double dx = dxs[i];

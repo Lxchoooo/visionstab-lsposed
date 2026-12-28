@@ -83,16 +83,24 @@ public class GlProxyRenderer {
     /** Hard lower bound for zoomInv (1/1.25). */
     private static final float ZOOM_MIN = 0.80f;
     /**
-     * Zoom-in is immediate (0.3.0/0.3.1 semantics): the crop needed to
-     * cover the current shift and rotation is applied on the same frame,
-     * so compensation is never clipped and never lags behind the shake.
-     * 0.3.2/0.3.3 eased it in (3/s, then 15/s) and clamped shift/rotation
-     * to the available crop: on MotoCam that read as weaker stabilization
-     * plus jerky catch-up. Zoom-out is the same follower 0.3.0/0.3.1 had
-     * — 4% of the gap per frame at 30 fps — expressed per second so it
-     * holds at any frame rate: -ln(0.96) * 30 = 1.2246/s.
+     * Zoom-in is eased at 3/s (0.3.6): MotoCam feedback on 0.3.5 said the
+     * immediate jump read as aggressive zooms, so the follower now closes
+     * 63% of the gap in ~0.33 s instead of snapping on the frame that needs
+     * it. While the zoom has not reached its target yet, coverageFit()
+     * scales the compensation back just enough to stay inside the buffer
+     * (allowed overshoot COVERAGE_EPS) instead of clamping a hard border.
+     * Zoom-out is the 0.3.0 follower: 4% of the gap per frame at 30 fps,
+     * expressed per second so it holds at any frame rate:
+     * -ln(0.96) * 30 = 1.2246/s.
      */
+    private static final float ZOOM_IN_RATE = 3.0f;
     private static final float ZOOM_OUT_RATE = 1.2246f;
+    /**
+     * Buffer fraction of coverage allowed to overshoot while the eased
+     * zoom catches up (bisection tolerance). 0.004 = up to ~5 px of clamped
+     * border at 1280 px on the worst transition frame, mean ~1 px.
+     */
+    static final float COVERAGE_EPS = 0.004f;
 
     private final HandlerThread thread;
     private final Handler handler;
@@ -539,12 +547,16 @@ public class GlProxyRenderer {
             }
             float dtSec = prevRender == 0L ? 1f / 30f : (now - prevRender) / 1e9f;
             p.zoomInv = nextZoom(p.zoomInv, targetZoom, dtSec);
-            // Zoom-in is immediate and zoomTargetFor() covers useS/useT/useRot
-            // with a 1% margin at the current aspect, so the sampled region is
-            // always inside the buffer and no secondary clamp is applied here.
-            // (0.3.2-0.3.4 scaled the compensation down to the available crop;
-            // that only belonged to the eased zoom-in and read as weaker
-            // stabilization on MotoCam.)
+            // Both zoom directions are eased, so on the first frames of a
+            // new shake the crop is still shallower than the target. Scale
+            // the applied compensation back along the same ray (s, t, rot
+            // together, direction preserved) until the sampled region fits
+            // the current crop within COVERAGE_EPS; the zoom follower keeps
+            // closing and the trim returns to 1 as it arrives.
+            float fit = coverageFit(p.zoomInv, useS, useT, useRot, aspect, COVERAGE_EPS);
+            useS *= fit;
+            useT *= fit;
+            useRot *= fit;
 
             GLES20.glViewport(0, 0, w, h);
             GLES20.glClearColor(0f, 0f, 0f, 1f);
@@ -716,25 +728,51 @@ public class GlProxyRenderer {
     }
 
     /**
-     * Zoom in immediately when coverage needs it, ease out otherwise;
-     * frame-rate independent via dtSec.
+     * Eased zoom follower, frame-rate independent via dtSec: ZOOM_IN_RATE
+     * when the target needs a tighter crop, ZOOM_OUT_RATE when it relaxes.
      */
     static float nextZoom(float current, float target, float dtSec) {
         if (!(current > 0f)) current = ZOOM_BASE;
         if (!(target > 0f)) target = ZOOM_BASE;
-        if (target < current) {
-            float v = target;
-            if (v > ZOOM_BASE) v = ZOOM_BASE;
-            if (v < ZOOM_MIN) v = ZOOM_MIN;
-            return v;
-        }
         if (!(dtSec > 0f)) dtSec = 1f / 30f;
         if (dtSec > 0.1f) dtSec = 0.1f;
-        float k = 1f - (float) Math.exp(-ZOOM_OUT_RATE * dtSec);
+        float rate = target < current ? ZOOM_IN_RATE : ZOOM_OUT_RATE;
+        float k = 1f - (float) Math.exp(-rate * dtSec);
         float v = current + k * (target - current);
         if (v > ZOOM_BASE) v = ZOOM_BASE;
         if (v < ZOOM_MIN) v = ZOOM_MIN;
         return v;
+    }
+
+    /**
+     * Largest f in [0,1] such that sampling with shift (f*s, f*t) and
+     * rotation f*rot still covers the whole view at zoomInv z, allowing
+     * 2*eps of overshoot in buffer units. Bisection: the feasible set is
+     * an interval starting at 0 because both extents grow with f.
+     */
+    static float coverageFit(float z, float s, float t, float rot, float aspect, float eps) {
+        if (!(aspect > 0f)) return 1f;
+        // No trim at all when full compensation already fits: the bisection
+        // would otherwise return 1 - 2^-14 and shave the motion slightly.
+        float sa1 = Math.abs((float) Math.sin(rot));
+        float ca1 = Math.abs((float) Math.cos(rot));
+        if (z * (ca1 + sa1 / aspect) + 2f * Math.abs(s) - 1f <= 2f * eps
+                && z * (sa1 * aspect + ca1) + 2f * Math.abs(t) - 1f <= 2f * eps) {
+            return 1f;
+        }
+        float lo = 0f, hi = 1f;
+        for (int it = 0; it < 14; it++) {
+            float f = 0.5f * (lo + hi);
+            float r = rot * f;
+            float sa = Math.abs((float) Math.sin(r));
+            float ca = Math.abs((float) Math.cos(r));
+            float ds = ca + sa / aspect;
+            float dt = sa * aspect + ca;
+            float eS = z * ds + 2f * Math.abs(s * f) - 1f;
+            float eT = z * dt + 2f * Math.abs(t * f) - 1f;
+            if (eS <= 2f * eps && eT <= 2f * eps) lo = f; else hi = f;
+        }
+        return lo;
     }
 
     private static void toGrayFlipped(byte[] rgba, byte[] gray) {
