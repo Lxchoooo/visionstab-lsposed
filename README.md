@@ -63,6 +63,27 @@ or any Camera2/CameraX app.
         rewritten copy is passed to Camera2. `proxyFor` is idempotent for
         surfaces that are already proxies (reused OutputConfigurations and
         retried sessions no longer get a nested proxy chain).
+- [x] Phase 2.1.3 (0.3.3):
+      - Zoom follower retuned: zoom-in `15/s` (was `3/s`), zoom-out `0.6/s`
+        with a `0.02` deadband. Coverage for a shake peak arrives in about
+        two frames at 30 fps instead of 100-150 ms of clipped compensation;
+        the crop still eases out and no longer breathes with the shake.
+        Local simulation (320x180, 30 fps): shake residual 0.51/0.20 px ->
+        0.41/0.11 px, rotation 0.00070 -> 0.00043 rad, coverage clamps 0,
+        zoom travel 0.079 -> 0.065.
+      - EGL attach failures are retried instead of killing the proxy:
+        `render()` no longer sets `failed=true` when `eglCreateWindowSurface`
+        or `eglMakeCurrent` fails (or when a render throws while a target is
+        being renegotiated); it retries on later frames while the target is
+        valid, logging at most once per second (`attempts=`, `targetValid=`,
+        `recovered after N attempts`). Targets the app released are still
+        reaped by `sweepProxies`.
+      - Temporary diagnostics (0.3.3 only) for the WhatsApp hot-flip
+        `EGL_BAD_ALLOC` (`BufferQueueProducer: already connected (cur=1
+        req=1)`): logs every app-side `EGL14.eglCreateWindowSurface`,
+        `SurfaceTexture.release` and `Surface.release`, the new `Surface`
+        created from a `SurfaceTexture`, and target/proxy identity on proxy
+        create/release.
 
 ## Install
 

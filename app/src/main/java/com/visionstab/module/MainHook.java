@@ -140,6 +140,8 @@ public class MainHook implements IXposedHookLoadPackage {
                         SurfaceTexture tex = (SurfaceTexture) param.args[0];
                         Surface surf = (Surface) param.thisObject;
                         textureToSurface.put(tex, surf);
+                        log("diag new Surface from " + tex + " -> " + surf
+                                + " thread=" + Thread.currentThread().getName());
                         try {
                             Field wf = SurfaceTexture.class.getDeclaredField("mDefaultWidth");
                             Field hf = SurfaceTexture.class.getDeclaredField("mDefaultHeight");
@@ -274,6 +276,63 @@ public class MainHook implements IXposedHookLoadPackage {
             log("session hooks installed");
         } catch (Throwable t) {
             log("session hook failed: " + t);
+        }
+
+        // 3) DIAG (temporary, 0.3.3): who connects a window surface, and when
+        // the app releases its SurfaceTexture/Surface between camera sessions.
+        try {
+            Class<?> egl14 = XposedHelpers.findClass("android.opengl.EGL14", cl);
+            XposedBridge.hookAllMethods(egl14, "eglCreateWindowSurface", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args.length >= 3 && param.args[2] instanceof Surface) {
+                            Thread th = Thread.currentThread();
+                            if ("VisionStabGL".equals(th.getName())) return;
+                            StringBuilder sb = new StringBuilder("diag app eglCreateWindowSurface win=")
+                                    .append(param.args[2])
+                                    .append(" thread=").append(th.getName());
+                            StackTraceElement[] st = th.getStackTrace();
+                            for (int i = 0; i < Math.min(st.length, 8); i++) {
+                                sb.append(" <- ").append(st[i].getClassName())
+                                        .append('.').append(st[i].getMethodName())
+                                        .append(':').append(st[i].getLineNumber());
+                            }
+                            log(sb.toString());
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            log("diag egl hook installed");
+        } catch (Throwable t) {
+            log("diag egl hook failed: " + t);
+        }
+        try {
+            Class<?> stCls = XposedHelpers.findClass("android.graphics.SurfaceTexture", cl);
+            XposedBridge.hookAllMethods(stCls, "release", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        log("diag st.release " + param.thisObject
+                                + " thread=" + Thread.currentThread().getName());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(Surface.class, "release", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        log("diag surface.release " + param.thisObject
+                                + " thread=" + Thread.currentThread().getName());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            log("diag release hooks installed");
+        } catch (Throwable t) {
+            log("diag release hooks failed: " + t);
         }
     }
 
@@ -613,7 +672,8 @@ public class MainHook implements IXposedHookLoadPackage {
             origProxyObj.put(original, proxy);
         }
         log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix
-                + " trackingCandidate=" + trackingCandidate);
+                + " trackingCandidate=" + trackingCandidate
+                + " target=" + original + " proxy=" + proxy.surface);
         return proxy.surface;
     }
 

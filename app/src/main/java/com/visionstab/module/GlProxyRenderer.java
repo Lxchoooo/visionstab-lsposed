@@ -65,6 +65,10 @@ public class GlProxyRenderer {
         public float zoomInv = ZOOM_BASE;
         /** System.nanoTime of the last render call for this proxy. */
         long lastRenderNanos;
+        /** Retry accounting for EGL surface attach failures. */
+        int createFailCount;
+        long lastCreateFailLogNanos;
+        long lastErrorLogNanos;
     }
 
     /** Notified on the GL thread when a dead proxy is torn down. */
@@ -79,13 +83,16 @@ public class GlProxyRenderer {
     /** Hard lower bound for zoomInv (1/1.25). */
     private static final float ZOOM_MIN = 0.80f;
     /**
-     * Zoom follower rates, 1/s. Both directions are eased: coverage is
-     * guaranteed by allowedShift(), so zoom never snaps in on a transient
-     * spike and then creeps back (the old instant-in / slow-out policy made
-     * the picture pump during normal handheld shake).
+     * Zoom follower rates, 1/s. Zoom-in is fast (coverage is available in
+     * about two frames at 30 fps, so allowedShift() barely trims a shake)
+     * but not instant; zoom-out is slow and needs target > zoomInv + H,
+     * so the crop does not breathe with the shake. 0.3.2 used 3.0/s in:
+     * the first 100-150 ms of every shake were clipped to 20-60% of the
+     * requested compensation, which read as weaker stabilization.
      */
-    private static final float ZOOM_IN_RATE = 3.0f;
-    private static final float ZOOM_OUT_RATE = 0.9f;
+    private static final float ZOOM_IN_RATE = 15.0f;
+    private static final float ZOOM_OUT_RATE = 0.6f;
+    private static final float ZOOM_OUT_HYST = 0.02f;
 
     private final HandlerThread thread;
     private final Handler handler;
@@ -316,6 +323,7 @@ public class GlProxyRenderer {
     }
 
     private void releaseProxy(Proxy q) {
+        log("proxy released target=" + q.target + " failed=" + q.failed);
         ProxyReleaseListener l = releaseListener;
         if (l != null) {
             try {
@@ -394,21 +402,52 @@ public class GlProxyRenderer {
             }
 
             if (p.eglSurface == null) {
+                if (p.target == null || !p.target.isValid()) return;
+                // A previous failure must not be permanent: WhatsApp on a hot
+                // camera flip briefly had the new SurfaceTexture's queue
+                // already EGL-connected (eglCreateWindowSurface err 0x3003,
+                // BufferQueueProducer "already connected (cur=1 req=1)"), and
+                // marking the proxy dead left the preview frozen for the whole
+                // session. Retry on every frame while the target is alive;
+                // logs are throttled to one line per second per proxy.
+                EGL14.eglGetError(); // drain any stale error on this thread
                 EGLSurface surf = EGL14.eglCreateWindowSurface(display, config, p.target,
                         new int[]{EGL14.EGL_NONE}, 0);
                 int err = EGL14.eglGetError();
-                if (surf == null || surf == EGL14.EGL_NO_SURFACE || err != EGL14.EGL_SUCCESS) {
-                    p.failed = true;
-                    log("eglCreateWindowSurface failed err=0x" + Integer.toHexString(err)
-                            + " target=" + p.target);
+                if (surf == null || surf == EGL14.EGL_NO_SURFACE) {
+                    p.createFailCount++;
+                    if (now - p.lastCreateFailLogNanos > 1_000_000_000L) {
+                        p.lastCreateFailLogNanos = now;
+                        log("eglCreateWindowSurface failed err=0x" + Integer.toHexString(err)
+                                + " attempts=" + p.createFailCount
+                                + " targetValid=" + p.target.isValid()
+                                + " target=" + p.target);
+                    }
                     return;
+                }
+                if (err != EGL14.EGL_SUCCESS) {
+                    log("eglCreateWindowSurface ok with err=0x" + Integer.toHexString(err)
+                            + " target=" + p.target);
+                }
+                if (p.createFailCount > 0) {
+                    log("eglCreateWindowSurface recovered after " + p.createFailCount
+                            + " attempts target=" + p.target);
+                    p.createFailCount = 0;
                 }
                 p.eglSurface = surf;
             }
 
             if (!EGL14.eglMakeCurrent(display, p.eglSurface, p.eglSurface, context)) {
-                p.failed = true;
-                log("eglMakeCurrent failed err=0x" + Integer.toHexString(EGL14.eglGetError()));
+                int err = EGL14.eglGetError();
+                EGL14.eglDestroySurface(display, p.eglSurface);
+                p.eglSurface = null;
+                p.createFailCount++;
+                if (now - p.lastCreateFailLogNanos > 1_000_000_000L) {
+                    p.lastCreateFailLogNanos = now;
+                    log("eglMakeCurrent failed err=0x" + Integer.toHexString(err)
+                            + " attempts=" + p.createFailCount
+                            + " target=" + p.target);
+                }
                 return;
             }
 
@@ -500,8 +539,13 @@ public class GlProxyRenderer {
 
             EGL14.eglSwapBuffers(display, p.eglSurface);
         } catch (Throwable t) {
-            log("render failed: " + t);
-            p.failed = true;
+            // Transient (surface being renegotiated, buffer abandoned on a
+            // camera switch): keep the proxy alive and try again on the next
+            // frame instead of freezing the stream permanently.
+            if (now - p.lastErrorLogNanos > 1_000_000_000L) {
+                p.lastErrorLogNanos = now;
+                log("render failed (retrying): " + t);
+            }
         } finally {
             if (display != null && dummySurface != null) {
                 EGL14.eglMakeCurrent(display, dummySurface, dummySurface, context);
@@ -674,7 +718,14 @@ public class GlProxyRenderer {
         if (!(current > 0f)) current = ZOOM_BASE;
         if (!(dtSec > 0f)) dtSec = 1f / 30f;
         if (dtSec > 0.1f) dtSec = 0.1f;
-        float rate = target < current ? ZOOM_IN_RATE : ZOOM_OUT_RATE;
+        float rate;
+        if (target < current) {
+            rate = ZOOM_IN_RATE;
+        } else if (target > current + ZOOM_OUT_HYST) {
+            rate = ZOOM_OUT_RATE;
+        } else {
+            return current;
+        }
         float k = 1f - (float) Math.exp(-rate * dtSec);
         float v = current + k * (target - current);
         if (v > ZOOM_BASE) v = ZOOM_BASE;
