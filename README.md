@@ -84,6 +84,37 @@ or any Camera2/CameraX app.
         `SurfaceTexture.release` and `Surface.release`, the new `Surface`
         created from a `SurfaceTexture`, and target/proxy identity on proxy
         create/release.
+- [x] Phase 2.1.4 (0.3.4):
+      - **WhatsApp hot-flip fixed (root cause confirmed from 0.3.3 logs).**
+        WhatsApp re-wraps the same preview `SurfaceTexture` in a new
+        `Surface` on every flip (12:23:36–42: `SurfaceTexture@5891a5c`
+        proxied, target surface released, new `Surface` from the same ST
+        handed to Camera2). The old proxy's EGLWindowSurface stayed
+        connected to that BufferQueue (`api:1`), so the new proxy's
+        `eglCreateWindowSurface` failed every frame with 0x3003
+        (`cur=1 req=1`) and the preview froze. Two bugs together:
+        1. `sweepProxies` was scheduled with `postDelayed(this,
+           SWEEP_PERIOD_NANOS)` — Handler takes milliseconds, so the sweep
+           period was 5e9 ms (~58 days) and **no proxy was ever reaped**
+           since 0.3.0 (zero `proxy released` lines in the whole LSPosed
+           log). Fixed with `SWEEP_PERIOD_MS = 5000`.
+        2. `proxyFor` now detects a new `Surface` wrapping a
+           `SurfaceTexture` that already has a proxy
+           (`surfaceTextureOf` reverse map) and calls
+           `renderer.releaseProxySync(old)` (EGL thread, waits) before
+           creating the new proxy, so `eglDestroySurface` disconnects the
+           queue first. Logs `releasing stale proxy for reused
+           SurfaceTexture ...`.
+      - Removed the temporary 0.3.3 EGL/release diagnostic hooks.
+      - **MotoCam zoom policy reverted to 0.3.1 semantics**: zoom-in is
+        immediate again (`target < current` returns the target on the same
+        frame; coverage always exists, so `allowedRot`/`allowedShift` no
+        longer trim compensation); zoom-out is eased at `1.2/s` dt-based
+        (0.3.1: 4% per frame at 30 fps). 0.3.2/0.3.3 eased the zoom-in and
+        clipped the shift/rotation until the crop caught up; on the phone
+        that read as "estabiliza menos" plus jerks/catch-up. Local sim:
+        shake residual 0.41/0.11 px, rotation 0.00045 rad, 0 coverage
+        clamps.
 
 ## Install
 

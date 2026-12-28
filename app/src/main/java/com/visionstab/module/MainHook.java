@@ -11,6 +11,7 @@ import android.view.Surface;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -79,6 +80,12 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<SurfaceTexture, Surface> textureToSurface =
             Collections.synchronizedMap(new IdentityHashMap<>());
+    // Reverse lookup for the same relation: which SurfaceTexture a given
+    // Surface wraps. Needed to detect an app re-wrapping an existing
+    // SurfaceTexture in a new Surface (WhatsApp camera flip) and tear down
+    // the stale proxy before attaching a new EGL window surface to it.
+    private final Map<Surface, SurfaceTexture> surfaceTextureOf =
+            Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Object, int[]> recorderSizes =
             Collections.synchronizedMap(new IdentityHashMap<>());
 
@@ -140,8 +147,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         SurfaceTexture tex = (SurfaceTexture) param.args[0];
                         Surface surf = (Surface) param.thisObject;
                         textureToSurface.put(tex, surf);
-                        log("diag new Surface from " + tex + " -> " + surf
-                                + " thread=" + Thread.currentThread().getName());
+                        surfaceTextureOf.put(surf, tex);
                         try {
                             Field wf = SurfaceTexture.class.getDeclaredField("mDefaultWidth");
                             Field hf = SurfaceTexture.class.getDeclaredField("mDefaultHeight");
@@ -276,63 +282,6 @@ public class MainHook implements IXposedHookLoadPackage {
             log("session hooks installed");
         } catch (Throwable t) {
             log("session hook failed: " + t);
-        }
-
-        // 3) DIAG (temporary, 0.3.3): who connects a window surface, and when
-        // the app releases its SurfaceTexture/Surface between camera sessions.
-        try {
-            Class<?> egl14 = XposedHelpers.findClass("android.opengl.EGL14", cl);
-            XposedBridge.hookAllMethods(egl14, "eglCreateWindowSurface", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        if (param.args.length >= 3 && param.args[2] instanceof Surface) {
-                            Thread th = Thread.currentThread();
-                            if ("VisionStabGL".equals(th.getName())) return;
-                            StringBuilder sb = new StringBuilder("diag app eglCreateWindowSurface win=")
-                                    .append(param.args[2])
-                                    .append(" thread=").append(th.getName());
-                            StackTraceElement[] st = th.getStackTrace();
-                            for (int i = 0; i < Math.min(st.length, 8); i++) {
-                                sb.append(" <- ").append(st[i].getClassName())
-                                        .append('.').append(st[i].getMethodName())
-                                        .append(':').append(st[i].getLineNumber());
-                            }
-                            log(sb.toString());
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            log("diag egl hook installed");
-        } catch (Throwable t) {
-            log("diag egl hook failed: " + t);
-        }
-        try {
-            Class<?> stCls = XposedHelpers.findClass("android.graphics.SurfaceTexture", cl);
-            XposedBridge.hookAllMethods(stCls, "release", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        log("diag st.release " + param.thisObject
-                                + " thread=" + Thread.currentThread().getName());
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            XposedBridge.hookAllMethods(Surface.class, "release", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        log("diag surface.release " + param.thisObject
-                                + " thread=" + Thread.currentThread().getName());
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            log("diag release hooks installed");
-        } catch (Throwable t) {
-            log("diag release hooks failed: " + t);
         }
     }
 
@@ -650,6 +599,30 @@ public class MainHook implements IXposedHookLoadPackage {
             renderer.setReleaseListener(this::onProxyReleased);
         }
         renderer.setStrength(pendingStrength);
+        // A new Surface wrapping a SurfaceTexture this app already proxied
+        // (WhatsApp hot camera flip re-wraps its preview ST): the old
+        // proxy's EGL window surface is still connected to that
+        // BufferQueue as EGL (api 1), so attaching a second one fails with
+        // 0x3003 EGL_BAD_ALLOC ("already connected (cur=1 req=1)"). Tear
+        // the stale proxy down first; destroying its EGLSurface disconnects
+        // the queue so the new proxy can attach.
+        SurfaceTexture st = surfaceTextureOf.get(original);
+        if (st != null) {
+            List<GlProxyRenderer.Proxy> stale = new ArrayList<>();
+            synchronized (origToProxy) {
+                for (Map.Entry<Surface, Surface> e : origToProxy.entrySet()) {
+                    Surface oldOrig = e.getKey();
+                    if (oldOrig == original) continue;
+                    GlProxyRenderer.Proxy op = origProxyObj.get(oldOrig);
+                    if (op != null && surfaceTextureOf.get(oldOrig) == st) stale.add(op);
+                }
+            }
+            for (GlProxyRenderer.Proxy op : stale) {
+                log("releasing stale proxy for reused SurfaceTexture " + st
+                        + " target=" + op.target);
+                renderer.releaseProxySync(op);
+            }
+        }
         // TikTok's preview consumer expects raw buffer orientation:
         // flip-Y-only copy (no view rotation) for that app only.
         boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
@@ -701,6 +674,7 @@ public class MainHook implements IXposedHookLoadPackage {
             encoderCache.remove(orig);
             surfaceSizes.remove(orig);
             passthrough.remove(orig);
+            surfaceTextureOf.remove(orig);
             synchronized (textureToSurface) {
                 java.util.Iterator<Map.Entry<SurfaceTexture, Surface>> it =
                         textureToSurface.entrySet().iterator();

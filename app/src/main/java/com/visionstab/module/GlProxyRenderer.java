@@ -83,19 +83,19 @@ public class GlProxyRenderer {
     /** Hard lower bound for zoomInv (1/1.25). */
     private static final float ZOOM_MIN = 0.80f;
     /**
-     * Zoom follower rates, 1/s. Zoom-in is fast (coverage is available in
-     * about two frames at 30 fps, so allowedShift() barely trims a shake)
-     * but not instant; zoom-out is slow and needs target > zoomInv + H,
-     * so the crop does not breathe with the shake. 0.3.2 used 3.0/s in:
-     * the first 100-150 ms of every shake were clipped to 20-60% of the
-     * requested compensation, which read as weaker stabilization.
+     * Zoom-in is immediate: the crop needed to cover the current shift and
+     * rotation is applied on the same frame, so compensation is never
+     * clipped and never lags behind the shake. 0.3.2/0.3.3 eased it in
+     * (3/s, then 15/s) and clamped shift/rotation to the available crop:
+     * on MotoCam that read as weaker stabilization plus jerky catch-up.
+     * Zoom-out is eased at ~1.2/s (0.3.1 used 4% per frame at 30 fps) so
+     * the crop relaxes smoothly instead of pumping when the shake stops.
      */
-    private static final float ZOOM_IN_RATE = 15.0f;
-    private static final float ZOOM_OUT_RATE = 0.6f;
-    private static final float ZOOM_OUT_HYST = 0.02f;
+    private static final float ZOOM_OUT_RATE = 1.2f;
 
     private final HandlerThread thread;
     private final Handler handler;
+    private volatile Thread glThread;
     private final CountDownLatch initLatch = new CountDownLatch(1);
     private volatile boolean initFailed;
 
@@ -138,7 +138,11 @@ public class GlProxyRenderer {
     private static final long SOURCE_IDLE_NANOS = 1_500_000_000L;
     // Dead proxy reaping: a proxy whose target surface is no longer valid
     // (camera closed) or that failed is released after it stops rendering.
-    private static final long SWEEP_PERIOD_NANOS = 5_000_000_000L;
+    // Handler.postDelayed takes MILLISECONDS: the 5e9 "nanos" constant used
+    // until 0.3.3 meant the sweep ran every 58 days, so no proxy was ever
+    // reaped and a stale EGL surface kept the app's SurfaceTexture queue
+    // connected (WhatsApp hot-flip EGL_BAD_ALLOC, cur=1 req=1).
+    private static final long SWEEP_PERIOD_MS = 5_000L;
     private static final long PROXY_IDLE_RELEASE_NANOS = 2_000_000_000L;
 
     /** Compensation gain from the module settings, 0..1. */
@@ -156,7 +160,7 @@ public class GlProxyRenderer {
             if (proxies.isEmpty()) {
                 sweepScheduled = false;
             } else {
-                handler.postDelayed(this, SWEEP_PERIOD_NANOS);
+                handler.postDelayed(this, SWEEP_PERIOD_MS);
             }
         }
     };
@@ -217,6 +221,7 @@ public class GlProxyRenderer {
         thread.start();
         handler = new Handler(thread.getLooper());
         handler.post(() -> {
+            glThread = Thread.currentThread();
             try {
                 initEgl();
                 compileProgram();
@@ -270,7 +275,7 @@ public class GlProxyRenderer {
                 proxies.add(p);
                 if (!sweepScheduled) {
                     sweepScheduled = true;
-                    handler.postDelayed(sweepTask, SWEEP_PERIOD_NANOS);
+                    handler.postDelayed(sweepTask, SWEEP_PERIOD_MS);
                 }
                 holder[0] = p;
             } catch (Throwable t) {
@@ -300,6 +305,42 @@ public class GlProxyRenderer {
 
     public void setReleaseListener(ProxyReleaseListener l) {
         releaseListener = l;
+    }
+
+    /**
+     * Tears down one proxy now (on the GL thread, waiting for it when
+     * called from elsewhere). Used when the app wraps the same
+     * SurfaceTexture in a new Surface (WhatsApp camera flip): the old EGL
+     * window surface keeps that BufferQueue connected as EGL (api 1), so a
+     * new eglCreateWindowSurface on it fails with 0x3003 EGL_BAD_ALLOC
+     * ("already connected (cur=1 req=1)") until the old surface is
+     * destroyed.
+     */
+    public boolean releaseProxySync(final Proxy p) {
+        if (p == null) return false;
+        if (Thread.currentThread() == glThread) {
+            if (!proxies.remove(p)) return false;
+            releaseProxy(p);
+            return true;
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        final boolean[] removed = new boolean[1];
+        handler.post(() -> {
+            try {
+                if (proxies.remove(p)) {
+                    releaseProxy(p);
+                    removed[0] = true;
+                }
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return removed[0];
     }
 
     /**
@@ -713,20 +754,22 @@ public class GlProxyRenderer {
         return v > 0f ? v : 0f;
     }
 
-    /** Eases zoomInv toward target; frame-rate independent via dtSec. */
+    /**
+     * Zoom in immediately when coverage needs it, ease out otherwise;
+     * frame-rate independent via dtSec.
+     */
     static float nextZoom(float current, float target, float dtSec) {
         if (!(current > 0f)) current = ZOOM_BASE;
+        if (!(target > 0f)) target = ZOOM_BASE;
+        if (target < current) {
+            float v = target;
+            if (v > ZOOM_BASE) v = ZOOM_BASE;
+            if (v < ZOOM_MIN) v = ZOOM_MIN;
+            return v;
+        }
         if (!(dtSec > 0f)) dtSec = 1f / 30f;
         if (dtSec > 0.1f) dtSec = 0.1f;
-        float rate;
-        if (target < current) {
-            rate = ZOOM_IN_RATE;
-        } else if (target > current + ZOOM_OUT_HYST) {
-            rate = ZOOM_OUT_RATE;
-        } else {
-            return current;
-        }
-        float k = 1f - (float) Math.exp(-rate * dtSec);
+        float k = 1f - (float) Math.exp(-ZOOM_OUT_RATE * dtSec);
         float v = current + k * (target - current);
         if (v > ZOOM_BASE) v = ZOOM_BASE;
         if (v < ZOOM_MIN) v = ZOOM_MIN;
