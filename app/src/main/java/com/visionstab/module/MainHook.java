@@ -102,6 +102,10 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
     private volatile int camera1PreviewW;
     private volatile int camera1PreviewH;
+    /** Set around proxyFor() from the Camera1 texture path so the proxy is a
+     *  tracking candidate even when SurfaceUtils does not classify the
+     *  app's SurfaceTexture wrapper as a preview surface. */
+    private final ThreadLocal<Boolean> camera1PreviewHint = new ThreadLocal<>();
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -309,7 +313,13 @@ public class MainHook implements IXposedHookLoadPackage {
                         Surface target = camera1SurfaceFor(appTex);
                         if (target == null) return;
                         int[] hint = camera1PreviewSize(appTex);
-                        Surface proxy = proxyFor(target, hint[0], hint[1]);
+                        Surface proxy;
+                        camera1PreviewHint.set(Boolean.TRUE);
+                        try {
+                            proxy = proxyFor(target, hint[0], hint[1]);
+                        } finally {
+                            camera1PreviewHint.remove();
+                        }
                         GlProxyRenderer.Proxy p = origProxyObj.get(target);
                         if (proxy != null && proxy != target
                                 && p != null && p.surfaceTexture != null) {
@@ -726,7 +736,8 @@ public class MainHook implements IXposedHookLoadPackage {
         boolean fullMatrix = !tikTok && !encoder;
         // Preview and encoder streams may feed a tracker; the renderer picks
         // one live source per buffer orientation class on the GL thread.
-        boolean trackingCandidate = tikTok || preview || encoder;
+        boolean trackingCandidate = tikTok || preview || encoder
+                || Boolean.TRUE.equals(camera1PreviewHint.get());
         GlProxyRenderer.Proxy proxy = renderer.createProxy(original, fullMatrix, trackingCandidate);
         if (proxy == null) {
             log("could not create proxy, passing through");
