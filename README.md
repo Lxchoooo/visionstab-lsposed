@@ -3,9 +3,9 @@
 Vision-only video stabilization for Android phones **without a gyroscope**
 or electronic stabilization. Instead of relying on IMU data, it estimates
 camera motion from the image itself (feature tracking) and compensates it
-with a GPU transform, intercepting Camera2 sessions inside each app via
-LSPosed — so it can apply to WhatsApp, Instagram, TikTok, the stock camera
-or any Camera2/CameraX app.
+with a GPU transform, intercepting Camera2 sessions and Camera1 previews
+inside each app via LSPosed — so it can apply to WhatsApp, Instagram,
+TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
 
 ## Status
 
@@ -182,13 +182,62 @@ or any Camera2/CameraX app.
         zoom-in, dt equivalence on both directions, min clamp, coverage
         trim fits the crop).
 
+- [x] Phase 2.1.7 (0.3.7):
+      - **Universal coverage.** The module has no package whitelist; the
+        LSPosed scope now covers every installed package that requests
+        `android.permission.CAMERA` (44 on the test device) instead of
+        four hand-picked apps, and `auto_include` (Vector-TS "include new
+        apps", one row per module+user) adds newly installed camera apps
+        automatically. No app selection in the manager is needed.
+      - **Camera1 (`android.hardware.Camera`) preview proxied.**
+        `setPreviewDisplay(SurfaceHolder)` is Java: the holder is replaced
+        by `ProxySurfaceHolder`, which delegates everything and returns
+        the proxy Surface from `getSurface()`. `setPreviewTexture(
+        SurfaceTexture)` is native and hooked best-effort: the app's
+        SurfaceTexture is wrapped in a target Surface for the renderer and
+        the proxy SurfaceTexture is handed to the camera. Preview size
+        comes from `SurfaceTexture.setDefaultBufferSize` (tracked for all
+        SurfaceTextures now) or `Camera.Parameters.setPreviewSize`. Still
+        capture and MediaRecorder recording streams are untouched; on
+        Camera1 the recorded file is not stabilized, only the preview.
+      - Tracker and zoom are unchanged from 0.3.6. Replay of the new
+        15.0 s / 24.5 fps clip (0.3.6 build): fails 57/369 (15%), mean
+        inliers 11.7/27.9, zoom min 0.816 mean 0.900 max step 0.0207,
+        coverage trim 81/369 meanFit 0.9688. Local probe suite on the
+        0.3.7 tree matches 0.3.6: `TrackerChecks` ALL PASS, Fail fast
+        0/180, burst 24/180, Ride k=1.3 fails 0 cut 53/63/77, Policy
+        k=1.0 residual 1.98/1.31/0.0033 zoom maxDz 0.0070.
+      - LSPosed fork on the test device is Vector-TS (`zygisk_vector`
+        v1.0, API 102, db `/data/adb/lspd/config/modules_config.db`).
+        Scope changes through `/data/adb/lspd/cli` apply to new app
+        processes without a reboot; the DB was backed up before the
+        wholesale scope change.
+
 ## Install
 
-1. Install LSPosed (Magisk).
+1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
+   scripted path below is `/data/adb/lspd/cli`).
 2. Build `app-debug.apk` (GitHub Actions workflow `build.yml` produces it
    as an artifact) and install it.
-3. In the LSPosed manager, enable VisionStab and select its scope
-   (camera apps). Force-stop the target app after changing scope.
+3. Enable VisionStab. Scope:
+   - LSPosed manager: add every app that uses the camera (or add them one
+     by one). The module hooks every Camera2/Camera1 preview target in
+     whichever process it is loaded into.
+   - Vector-TS / scripted, all camera-capable apps on user 0:
+     ```sh
+     set --
+     for p in $(pm list packages | cut -d: -f2); do
+       dumpsys package "$p" | grep -q 'android.permission.CAMERA' && set -- "$@" "$p/0"
+     done
+     /data/adb/lspd/cli scope add com.visionstab.module "$@"
+     sqlite3 /data/adb/lspd/config/modules_config.db \
+       "INSERT OR IGNORE INTO auto_include(mid,user_id) SELECT mid,0 FROM modules WHERE module_pkg_name='com.visionstab.module';"
+     ```
+     The `auto_include` row is the CLI equivalent of the manager's
+     "include new apps" toggle: apps installed later enter the scope
+     automatically.
+   Force-stop the app (or just reopen it) after it enters the scope;
+   scope changes apply to new processes and need no reboot.
 4. Logs: `adb logcat | grep VisionStab` (tag `Xposed`).
 
 > Warning: hooks modify WhatsApp/TikTok/Instagram in-memory. Use a test

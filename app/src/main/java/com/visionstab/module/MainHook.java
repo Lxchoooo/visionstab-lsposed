@@ -2,12 +2,15 @@ package com.visionstab.module;
 
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
+import android.graphics.Canvas;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.media.ImageReader;
 import android.media.MediaCodec;
 import android.media.MediaRecorder;
 import android.view.Surface;
+import android.view.SurfaceHolder;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -88,6 +91,17 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.synchronizedMap(new IdentityHashMap<>());
     private final Map<Object, int[]> recorderSizes =
             Collections.synchronizedMap(new IdentityHashMap<>());
+    // Camera1 (android.hardware.Camera): app SurfaceTexture -> the Surface we
+    // wrap around it as the renderer's target, plus the last buffer size the
+    // app set on that SurfaceTexture and the last Parameters.setPreviewSize.
+    private final Map<SurfaceTexture, Surface> camera1Surfaces =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<SurfaceTexture, int[]> surfaceTextureSizes =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Set<SurfaceTexture> proxyTextures =
+            Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
+    private volatile int camera1PreviewW;
+    private volatile int camera1PreviewH;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -133,11 +147,16 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(stCls, "setDefaultBufferSize", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                    Surface s = textureToSurface.get((SurfaceTexture) param.thisObject);
-                    if (s != null && param.args.length >= 2
-                            && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
-                        surfaceSizes.put(s, new int[]{(Integer) param.args[0], (Integer) param.args[1]});
-                    }
+                    if (param.args.length < 2
+                            || !(param.args[0] instanceof Integer)
+                            || !(param.args[1] instanceof Integer)) return;
+                    int w = (Integer) param.args[0];
+                    int h = (Integer) param.args[1];
+                    if (w <= 0 || h <= 0) return;
+                    SurfaceTexture tex = (SurfaceTexture) param.thisObject;
+                    surfaceTextureSizes.put(tex, new int[]{w, h});
+                    Surface s = textureToSurface.get(tex);
+                    if (s != null) surfaceSizes.put(s, new int[]{w, h});
                 }
             });
             XposedBridge.hookAllConstructors(Surface.class, new XC_MethodHook() {
@@ -155,7 +174,10 @@ public class MainHook implements IXposedHookLoadPackage {
                             hf.setAccessible(true);
                             int w = wf.getInt(tex);
                             int h = hf.getInt(tex);
-                            if (w > 0 && h > 0) surfaceSizes.put(surf, new int[]{w, h});
+                            if (w > 0 && h > 0) {
+                                surfaceSizes.put(surf, new int[]{w, h});
+                                surfaceTextureSizes.put(tex, new int[]{w, h});
+                            }
                         } catch (Throwable ignored) {
                         }
                     }
@@ -248,6 +270,78 @@ public class MainHook implements IXposedHookLoadPackage {
             log("ImageReader hook installed");
         } catch (Throwable t) {
             log("ImageReader hook failed: " + t);
+        }
+
+        // 1c) Camera1 (android.hardware.Camera) preview. Legacy API still
+        // used by older apps: setPreviewDisplay(holder) is Java and hands
+        // holder.getSurface() to the native camera; setPreviewTexture(st)
+        // is a native method that receives the SurfaceTexture directly.
+        // Both preview targets are replaced by a proxy; still capture and
+        // MediaRecorder recording streams are not touched.
+        try {
+            Class<?> cam1Cls = XposedHelpers.findClass("android.hardware.Camera", cl);
+            XC_MethodHook previewDisplayHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length < 1 || !(param.args[0] instanceof SurfaceHolder)) return;
+                    try {
+                        SurfaceHolder holder = (SurfaceHolder) param.args[0];
+                        Surface orig = holder.getSurface();
+                        if (orig == null || !orig.isValid()) return;
+                        Surface proxy = proxyFor(orig);
+                        if (proxy != null && proxy != orig) {
+                            param.args[0] = new ProxySurfaceHolder(holder, proxy);
+                            log("camera1 preview display proxied");
+                        }
+                    } catch (Throwable t) {
+                        log("camera1 setPreviewDisplay hook failed, keeping original: " + t);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(cam1Cls, "setPreviewDisplay", previewDisplayHook);
+            XC_MethodHook previewTextureHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length < 1 || !(param.args[0] instanceof SurfaceTexture)) return;
+                    try {
+                        SurfaceTexture appTex = (SurfaceTexture) param.args[0];
+                        if (proxyTextures.contains(appTex)) return;
+                        Surface target = camera1SurfaceFor(appTex);
+                        if (target == null) return;
+                        int[] hint = camera1PreviewSize(appTex);
+                        Surface proxy = proxyFor(target, hint[0], hint[1]);
+                        GlProxyRenderer.Proxy p = origProxyObj.get(target);
+                        if (proxy != null && proxy != target
+                                && p != null && p.surfaceTexture != null) {
+                            proxyTextures.add(p.surfaceTexture);
+                            param.args[0] = p.surfaceTexture;
+                            log("camera1 preview texture proxied " + hint[0] + "x" + hint[1]);
+                        }
+                    } catch (Throwable t) {
+                        log("camera1 setPreviewTexture hook failed, keeping original: " + t);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(cam1Cls, "setPreviewTexture", previewTextureHook);
+            Class<?> camParamsCls = XposedHelpers.findClass(
+                    "android.hardware.Camera$Parameters", cl);
+            XposedBridge.hookAllMethods(camParamsCls, "setPreviewSize", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length >= 2
+                            && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
+                        int w = (Integer) param.args[0];
+                        int h = (Integer) param.args[1];
+                        if (w > 0 && h > 0) {
+                            camera1PreviewW = w;
+                            camera1PreviewH = h;
+                        }
+                    }
+                }
+            });
+            log("camera1 hooks installed");
+        } catch (Throwable t) {
+            log("camera1 hook failed: " + t);
         }
 
         // 2) CameraDeviceImpl.createCaptureSession* (all overloads)
@@ -682,7 +776,71 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (it.next().getValue() == orig) it.remove();
                 }
             }
+            synchronized (camera1Surfaces) {
+                java.util.Iterator<Map.Entry<SurfaceTexture, Surface>> it =
+                        camera1Surfaces.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (it.next().getValue() == orig) it.remove();
+                }
+            }
+            if (proxy != null && proxy.surfaceTexture != null) {
+                proxyTextures.remove(proxy.surfaceTexture);
+            }
         }
+    }
+
+    /** Wraps a Camera1 SurfaceTexture in a target Surface for the renderer. */
+    private Surface camera1SurfaceFor(SurfaceTexture tex) {
+        if (tex == null) return null;
+        Surface existing = camera1Surfaces.get(tex);
+        if (existing != null && existing.isValid()) return existing;
+        Surface s = new Surface(tex);
+        camera1Surfaces.put(tex, s);
+        return s;
+    }
+
+    /**
+     * Buffer size for a Camera1 preview SurfaceTexture: what the app set on
+     * the texture, else the last Parameters.setPreviewSize, else unknown
+     * (applySize then asks SurfaceUtils / the EGL surface).
+     */
+    private int[] camera1PreviewSize(SurfaceTexture tex) {
+        int[] sz = surfaceTextureSizes.get(tex);
+        if (sz != null && sz[0] > 0 && sz[1] > 0) return sz;
+        int w = camera1PreviewW;
+        int h = camera1PreviewH;
+        if (w > 0 && h > 0) return new int[]{w, h};
+        return new int[]{0, 0};
+    }
+
+    /**
+     * Camera1's Java setPreviewDisplay(holder) only calls holder.getSurface()
+     * and hands that to the native camera, so the holder is replaced by a
+     * delegating one whose getSurface() returns the proxy surface.
+     */
+    @SuppressWarnings("deprecation")
+    private static final class ProxySurfaceHolder implements SurfaceHolder {
+        private final SurfaceHolder delegate;
+        private final Surface proxy;
+
+        ProxySurfaceHolder(SurfaceHolder delegate, Surface proxy) {
+            this.delegate = delegate;
+            this.proxy = proxy;
+        }
+
+        @Override public void addCallback(Callback callback) { delegate.addCallback(callback); }
+        @Override public void removeCallback(Callback callback) { delegate.removeCallback(callback); }
+        @Override public boolean isCreating() { return delegate.isCreating(); }
+        @Override public void setType(int type) { delegate.setType(type); }
+        @Override public void setFixedSize(int width, int height) { delegate.setFixedSize(width, height); }
+        @Override public void setSizeFromLayout() { delegate.setSizeFromLayout(); }
+        @Override public void setFormat(int format) { delegate.setFormat(format); }
+        @Override public void setKeepScreenOn(boolean screenOn) { delegate.setKeepScreenOn(screenOn); }
+        @Override public Canvas lockCanvas() { return delegate.lockCanvas(); }
+        @Override public Canvas lockCanvas(Rect dirty) { return delegate.lockCanvas(dirty); }
+        @Override public void unlockCanvasAndPost(Canvas canvas) { delegate.unlockCanvasAndPost(canvas); }
+        @Override public Rect getSurfaceFrame() { return delegate.getSurfaceFrame(); }
+        @Override public Surface getSurface() { return proxy; }
     }
 
     private void log(String msg) {
