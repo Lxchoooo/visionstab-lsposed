@@ -10,10 +10,14 @@ import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Process;
 import android.view.Surface;
 
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -26,9 +30,10 @@ import de.robv.android.xposed.XposedBridge;
  * original Surface.
  *
  * All render() and trackFrame() work runs on the single GL thread. On the
- * proxy selected as tracking source, each frame is downsampled (centre
- * cropped to 16:9, square pixels) into a 320x180 FBO, read back and given
- * to MotionTracker on the same thread, so the compensation computed from a
+ * proxy selected as tracking source, each frame is downsampled (full frame
+ * centre-cropped to the tracker's square-pixel aspect: 320x180 landscape or
+ * 180x320 portrait) into a 320x320 FBO, read back and given to
+ * MotionTracker on the same thread, so the compensation computed from a
  * frame is applied to that same frame (no frame delay). Every proxy with
  * the same buffer orientation applies the shared compensation in its
  * fragment shader; coverage is guaranteed by a dynamic zoom derived from
@@ -43,11 +48,14 @@ public class GlProxyRenderer {
 
     public static class Proxy {
         public Surface target;
-        public Surface surface;
-        public SurfaceTexture surfaceTexture;
+        public volatile Surface surface;
+        public volatile SurfaceTexture surfaceTexture;
         public int texId;
         public EGLSurface eglSurface;
         public boolean failed;
+        volatile boolean released;
+        /** True once the proxy has been added to the renderer and handed out. */
+        volatile boolean published;
         public final float[] matrix = new float[16];
         public boolean loggedGeom;
         public boolean applyFullMatrix = true;
@@ -78,6 +86,14 @@ public class GlProxyRenderer {
 
     private static final String TAG = "VisionStab/GL";
     private static final int EGL_RECORDABLE_ANDROID = 0x3142;
+    // SurfaceTextures created by this renderer; surface lifecycle hooks in
+    // MainHook must ignore the Surface wrapper we create around them.
+    private static final Set<SurfaceTexture> INTERNAL_TEXTURES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+    public static boolean isInternalTexture(SurfaceTexture tex) {
+        return tex != null && INTERNAL_TEXTURES.contains(tex);
+    }
     /** Zoom when no compensation is needed (1.0 = no crop). */
     private static final float ZOOM_BASE = 0.95f;
     /** Hard lower bound for zoomInv (1/1.25). */
@@ -130,7 +146,9 @@ public class GlProxyRenderer {
     private int grayUniformCrop;
     private ByteBuffer readBuffer;
     private byte[] rgbaScratch;
-    private byte[] grayScratch;
+    private byte[] grayScratchLandscape;
+    private byte[] grayScratchPortrait;
+    private static final int MAX_TRACK_DIM = 320;
 
     // Cached reflection for SurfaceTexture.getBufferSize() (hidden API);
     // GL thread only.
@@ -173,12 +191,13 @@ public class GlProxyRenderer {
             }
         }
     };
-    private final TrackingState landscapeState = new TrackingState("landscape");
-    private final TrackingState portraitState = new TrackingState("portrait");
+    private final TrackingState landscapeState = new TrackingState("landscape", false);
+    private final TrackingState portraitState = new TrackingState("portrait", true);
 
     private static final class TrackingState {
         final String name;
-        final MotionTracker tracker = new MotionTracker();
+        final boolean portrait;
+        final MotionTracker tracker;
         Proxy source;
         boolean known;
         float s;
@@ -197,8 +216,10 @@ public class GlProxyRenderer {
         long windowStartNanos;
         int perfFrames;
 
-        TrackingState(String name) {
+        TrackingState(String name, boolean portrait) {
             this.name = name;
+            this.portrait = portrait;
+            this.tracker = new MotionTracker(portrait);
         }
 
         void clear() {
@@ -230,6 +251,10 @@ public class GlProxyRenderer {
         thread.start();
         handler = new Handler(thread.getLooper());
         handler.post(() -> {
+            // Camera preview is latency sensitive; keep the GL/tracking thread
+            // above ordinary background work so UI/main-thread load cannot
+            // starve frame rendering on low-end phones.
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
             glThread = Thread.currentThread();
             try {
                 initEgl();
@@ -251,14 +276,24 @@ public class GlProxyRenderer {
                 return null;
             }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             return null;
         }
 
+        final Object createLock = new Object();
         final Proxy[] holder = new Proxy[1];
+        final boolean[] done = new boolean[1];
+        final boolean[] cancelled = new boolean[1];
         final CountDownLatch latch = new CountDownLatch(1);
         handler.post(() -> {
+            Proxy p = null;
+            boolean publish = false;
             try {
-                Proxy p = new Proxy();
+                synchronized (createLock) {
+                    if (cancelled[0]) return;
+                }
+                p = new Proxy();
+                final Proxy fp = p;
                 p.target = target;
                 p.applyFullMatrix = applyFullMatrix;
                 p.trackingCandidate = trackingCandidate;
@@ -278,28 +313,68 @@ public class GlProxyRenderer {
 
                 @SuppressWarnings("deprecation")
                 SurfaceTexture st = new SurfaceTexture(p.texId);
+                INTERNAL_TEXTURES.add(st);
                 p.surfaceTexture = st;
                 p.surface = new Surface(st);
-                st.setOnFrameAvailableListener(surfaceTexture -> render(p), handler);
-                proxies.add(p);
-                if (!sweepScheduled) {
+                st.setOnFrameAvailableListener(surfaceTexture -> render(fp), handler);
+
+                synchronized (createLock) {
+                    if (!cancelled[0]) {
+                        p.published = true;
+                        proxies.add(p);
+                        holder[0] = p;
+                        done[0] = true;
+                        publish = true;
+                    }
+                }
+                if (publish && !sweepScheduled) {
                     sweepScheduled = true;
                     handler.postDelayed(sweepTask, SWEEP_PERIOD_MS);
                 }
-                holder[0] = p;
             } catch (Throwable t) {
                 log("createProxy failed: " + t);
-                holder[0] = null;
+                if (p != null) releaseProxy(p);
+                p = null;
             } finally {
+                if (!publish && p != null) {
+                    // Caller timed out while the proxy was being built: never
+                    // leave an orphan EGL texture/SurfaceTexture behind.
+                    log("discarding cancelled proxy for " + target);
+                    releaseProxy(p);
+                }
+                synchronized (createLock) {
+                    if (!publish) done[0] = true;
+                }
                 latch.countDown();
             }
         });
         try {
-            if (!latch.await(500, TimeUnit.MILLISECONDS)) {
-                log("createProxy timed out");
-                return null;
+            if (!latch.await(800, TimeUnit.MILLISECONDS)) {
+                synchronized (createLock) {
+                    if (!done[0]) {
+                        cancelled[0] = true;
+                        log("createProxy timed out");
+                        return null;
+                    }
+                    return holder[0];
+                }
             }
         } catch (InterruptedException e) {
+            Proxy orphan = null;
+            synchronized (createLock) {
+                cancelled[0] = true;
+                if (done[0] && holder[0] != null) {
+                    orphan = holder[0];
+                    holder[0] = null;
+                }
+            }
+            if (orphan != null) {
+                final Proxy toRelease = orphan;
+                handler.post(() -> {
+                    if (proxies.remove(toRelease)) releaseProxy(toRelease);
+                });
+            }
+            Thread.currentThread().interrupt();
             return null;
         }
         return holder[0];
@@ -317,39 +392,26 @@ public class GlProxyRenderer {
     }
 
     /**
-     * Tears down one proxy now (on the GL thread, waiting for it when
-     * called from elsewhere). Used when the app wraps the same
-     * SurfaceTexture in a new Surface (WhatsApp camera flip): the old EGL
-     * window surface keeps that BufferQueue connected as EGL (api 1), so a
-     * new eglCreateWindowSurface on it fails with 0x3003 EGL_BAD_ALLOC
-     * ("already connected (cur=1 req=1)") until the old surface is
-     * destroyed.
+     * Queues teardown of one proxy on the GL thread without blocking the
+     * caller. Used when the app wraps the same SurfaceTexture in a new
+     * Surface (WhatsApp camera flip): the old EGL window surface keeps that
+     * BufferQueue connected as EGL (api 1), so a new eglCreateWindowSurface
+     * on it fails with 0x3003 EGL_BAD_ALLOC ("already connected (cur=1
+     * req=1)") until the old surface is destroyed. The GL handler is FIFO,
+     * so posting this release before the next createProxy task guarantees
+     * the old EGL surface is destroyed first without blocking camera/UI
+     * threads (which caused frame stalls on slow devices).
      */
-    public boolean releaseProxySync(final Proxy p) {
+    public boolean releaseProxyAsync(final Proxy p) {
         if (p == null) return false;
         if (Thread.currentThread() == glThread) {
-            if (!proxies.remove(p)) return false;
-            releaseProxy(p);
+            if (proxies.remove(p)) releaseProxy(p);
             return true;
         }
-        final CountDownLatch latch = new CountDownLatch(1);
-        final boolean[] removed = new boolean[1];
         handler.post(() -> {
-            try {
-                if (proxies.remove(p)) {
-                    releaseProxy(p);
-                    removed[0] = true;
-                }
-            } finally {
-                latch.countDown();
-            }
+            if (proxies.remove(p)) releaseProxy(p);
         });
-        try {
-            latch.await(500, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        return removed[0];
+        return true;
     }
 
     /**
@@ -373,15 +435,22 @@ public class GlProxyRenderer {
     }
 
     private void releaseProxy(Proxy q) {
+        if (q == null || q.released) return;
+        q.released = true;
+        SurfaceTexture pst = q.surfaceTexture;
+        Surface ps = q.surface;
         log("proxy released target=" + q.target + " failed=" + q.failed);
-        ProxyReleaseListener l = releaseListener;
-        if (l != null) {
-            try {
-                l.onProxyReleased(q);
-            } catch (Throwable t) {
-                log("release listener failed: " + t);
+        if (q.published) {
+            ProxyReleaseListener l = releaseListener;
+            if (l != null) {
+                try {
+                    l.onProxyReleased(q);
+                } catch (Throwable t) {
+                    log("release listener failed: " + t);
+                }
             }
         }
+        if (pst != null) INTERNAL_TEXTURES.remove(pst);
         if (landscapeState.source == q) {
             landscapeState.source = null;
             landscapeState.known = false;
@@ -410,33 +479,34 @@ public class GlProxyRenderer {
                 GLES20.glDeleteTextures(1, deleteTexScratch, 0);
                 q.texId = 0;
             }
-            if (q.surfaceTexture != null) {
-                q.surfaceTexture.setOnFrameAvailableListener((SurfaceTexture.OnFrameAvailableListener) null);
-                q.surfaceTexture.release();
-                q.surfaceTexture = null;
+            if (ps != null) {
+                ps.release();
             }
-            if (q.surface != null) {
-                q.surface.release();
-                q.surface = null;
+            if (pst != null) {
+                pst.setOnFrameAvailableListener((SurfaceTexture.OnFrameAvailableListener) null);
+                pst.release();
             }
+            q.surface = null;
+            q.surfaceTexture = null;
         } catch (Throwable t) {
             log("releaseProxy failed: " + t);
         }
     }
 
     private void render(Proxy p) {
-        if (p.failed || initFailed) return;
+        if (p == null || p.released || p.failed || initFailed) return;
+        SurfaceTexture pst = p.surfaceTexture;
+        if (pst == null) return;
         long now = System.nanoTime();
         long prevRender = p.lastRenderNanos;
-        p.lastRenderNanos = now;
         try {
-            p.surfaceTexture.updateTexImage();
+            pst.updateTexImage();
             if (p.applyFullMatrix) {
-                p.surfaceTexture.getTransformMatrix(p.matrix);
+                pst.getTransformMatrix(p.matrix);
             } else {
                 System.arraycopy(FLIP_Y_MATRIX, 0, p.matrix, 0, 16);
             }
-            if (queryBufferSize(p.surfaceTexture, bufferSizeScratch)
+            if (queryBufferSize(pst, bufferSizeScratch)
                     && bufferSizeScratch[0] > 0 && bufferSizeScratch[1] > 0) {
                 p.bufW = bufferSizeScratch[0];
                 p.bufH = bufferSizeScratch[1];
@@ -577,7 +647,9 @@ public class GlProxyRenderer {
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
             GLES20.glDisableVertexAttribArray(attribPos);
 
-            EGL14.eglSwapBuffers(display, p.eglSurface);
+            if (EGL14.eglSwapBuffers(display, p.eglSurface)) {
+                p.lastRenderNanos = now;
+            }
         } catch (Throwable t) {
             // Transient (surface being renegotiated, buffer abandoned on a
             // camera switch): keep the proxy alive and try again on the next
@@ -633,19 +705,30 @@ public class GlProxyRenderer {
         state.lastFrameNanos = nowNanos;
         if (trackFbo == 0 || grayProgram == 0) return;
         if (strength <= 0f) return;
+        SurfaceTexture st = p.surfaceTexture;
+        if (st == null || p.released) return;
         try {
             long glStart = System.nanoTime();
+            // Track the whole frame in the natural orientation: 320x180 for
+            // landscape buffers and 180x320 for portrait buffers. Portrait
+            // video is the dominant use case and the old 16:9 centre crop
+            // threw away ~68% of its vertical field, leaving the tracker with
+            // only a thin middle band.
+            int tw = state.tracker.width();
+            int th = state.tracker.height();
             float aspect = p.aspect > 0f ? p.aspect : 1f;
-            float fboAspect = (float) MotionTracker.W / (float) MotionTracker.H;
+            float targetAspect = (float) tw / (float) th;
             float fx = 1f;
             float fy = 1f;
-            if (aspect > fboAspect) {
-                fx = fboAspect / aspect;
+            if (aspect > targetAspect) {
+                fx = targetAspect / aspect;
             } else {
-                fy = aspect / fboAspect;
+                fy = aspect / targetAspect;
             }
+            if (!(fx > 0.02f) || fx > 1f) fx = 1f;
+            if (!(fy > 0.02f) || fy > 1f) fy = 1f;
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, trackFbo);
-            GLES20.glViewport(0, 0, MotionTracker.W, MotionTracker.H);
+            GLES20.glViewport(0, 0, tw, th);
             GLES20.glUseProgram(grayProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
@@ -655,14 +738,16 @@ public class GlProxyRenderer {
             GLES20.glVertexAttribPointer(grayAttribPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
             GLES20.glDisableVertexAttribArray(grayAttribPos);
+            int bytes = tw * th * 4;
             readBuffer.rewind();
-            GLES20.glReadPixels(0, 0, MotionTracker.W, MotionTracker.H,
+            GLES20.glReadPixels(0, 0, tw, th,
                     GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuffer);
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
             readBuffer.rewind();
-            readBuffer.get(rgbaScratch);
-            toGrayFlipped(rgbaScratch, grayScratch);
-            long stamp = p.surfaceTexture.getTimestamp();
+            readBuffer.get(rgbaScratch, 0, bytes);
+            byte[] grayScratch = state.portrait ? grayScratchPortrait : grayScratchLandscape;
+            toGrayFlipped(rgbaScratch, grayScratch, tw, th);
+            long stamp = st.getTimestamp();
             if (stamp <= 0L) stamp = nowNanos;
             long glEnd = System.nanoTime();
             float[] comp = state.tracker.process(grayScratch, stamp, fx, fy);
@@ -701,6 +786,10 @@ public class GlProxyRenderer {
             }
         } catch (Throwable t) {
             log("trackFrame failed: " + t);
+        } finally {
+            // Never leave the tracking FBO bound: the next main draw assumes
+            // framebuffer 0 and would otherwise render off-screen.
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         }
     }
 
@@ -775,14 +864,14 @@ public class GlProxyRenderer {
         return lo;
     }
 
-    private static void toGrayFlipped(byte[] rgba, byte[] gray) {
-        int w = MotionTracker.W;
-        int h = MotionTracker.H;
+    private static void toGrayFlipped(byte[] rgba, byte[] gray, int w, int h) {
+        int srcStride = w * 4;
         for (int y = 0; y < h; y++) {
-            int srcRow = (h - 1 - y) * w * 4;
-            int dstRow = y * w;
+            int src = (h - 1 - y) * srcStride;
+            int dst = y * w;
             for (int x = 0; x < w; x++) {
-                gray[dstRow + x] = rgba[srcRow + x * 4];
+                gray[dst + x] = rgba[src];
+                src += 4;
             }
         }
     }
@@ -844,7 +933,7 @@ public class GlProxyRenderer {
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, MotionTracker.W, MotionTracker.H,
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, MAX_TRACK_DIM, MAX_TRACK_DIM,
                     0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
             int[] fb = new int[1];
             GLES20.glGenFramebuffers(1, fb, 0);
@@ -867,8 +956,9 @@ public class GlProxyRenderer {
                     "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
                     "}\n";
             // vUv is GL style (y up); raw camera texture coords are s right,
-            // t down, so raw = (vUv.x, 1 - vUv.y). Centre-crop that to 16:9
-            // (uCrop = fractions of the buffer covered) so pixels are square.
+            // t down, so raw = (vUv.x, 1 - vUv.y). Centre-crop to the active
+            // tracker's aspect (320x180 or 180x320) with uCrop = fractions of
+            // the buffer covered, so pixels are square in both orientations.
             String grayFragment =
                     "#extension GL_OES_EGL_image_external : require\n" +
                     "precision mediump float;\n" +
@@ -898,11 +988,13 @@ public class GlProxyRenderer {
             grayAttribPos = GLES20.glGetAttribLocation(grayProgram, "aPos");
             grayUniformSampler = GLES20.glGetUniformLocation(grayProgram, "uSampler");
             grayUniformCrop = GLES20.glGetUniformLocation(grayProgram, "uCrop");
-            readBuffer = ByteBuffer.allocateDirect(MotionTracker.W * MotionTracker.H * 4)
+            int maxBytes = MAX_TRACK_DIM * MAX_TRACK_DIM * 4;
+            readBuffer = ByteBuffer.allocateDirect(maxBytes)
                     .order(java.nio.ByteOrder.nativeOrder());
-            rgbaScratch = new byte[MotionTracker.W * MotionTracker.H * 4];
-            grayScratch = new byte[MotionTracker.W * MotionTracker.H];
-            log("tracking initialized");
+            rgbaScratch = new byte[maxBytes];
+            grayScratchLandscape = new byte[MotionTracker.LANDSCAPE_W * MotionTracker.LANDSCAPE_H];
+            grayScratchPortrait = new byte[MotionTracker.PORTRAIT_W * MotionTracker.PORTRAIT_H];
+            log("tracking initialized (landscape 320x180, portrait 180x320)");
         } catch (Throwable t) {
             log("initTracking failed: " + t);
             trackFbo = 0;

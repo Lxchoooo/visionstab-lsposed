@@ -1,17 +1,27 @@
 package com.visionstab.module;
 
 /**
- * Block-matching motion estimator on 320x180 grayscale frames.
+ * Block-matching motion estimator on a small square-pixel grayscale frame.
  *
- * The renderer hands in a square-pixel, centre-cropped view of the camera
- * buffer (16:9 FBO), so pixel displacement is isotropic and a rotation of
- * the image is a rotation in pixels.
+ * Two geometries are supported so portrait video is not tracked through a
+ * thin horizontal strip:
+ *   - landscape buffers: 320x180 with a 7x4 grid of blocks;
+ *   - portrait buffers:  180x320 with a 4x7 grid of blocks.
+ * In both cases pixels are square (the renderer centre-crops the buffer to
+ * the tracker's aspect ratio) and the supplied gray buffer has exactly
+ * width*height bytes, row 0 at the top of the cropped view.
  *
  * Each frame is matched coarse-to-fine (subsampled SAD over +-SEARCH, then
- * full-resolution refinement and a parabola subpixel step). The block
- * displacements are fitted with a rotation-aware weighted least-squares
- * model (dx = tx - th*ry, dy = ty + th*rx): first with 5 Huber IRLS passes
- * so blur/shutter/zoom-parallax outliers cannot drag the model, then the
+ * full-resolution refinement and a parabola subpixel step). Candidate order
+ * is chosen so the early-exit bound becomes tight immediately: the motion
+ * predicted from the previous frame is tried first during the coarse pass,
+ * and offsets are visited from the centre out during refinement. Early exit
+ * is exact (a candidate whose partial SAD already reaches the best can never
+ * win), so ordering changes speed, not the search result. Auto-exposure
+ * brightness offsets are removed before SAD. The block displacements are
+ * fitted with a rotation-aware weighted least-squares model
+ * (dx = tx - th*ry, dy = ty + th*rx): first with 5 Huber IRLS passes so
+ * blur/shutter/zoom-parallax outliers cannot drag the model, then the
  * inliers are re-selected with a motion-adaptive radius (1.5 to 2.5 px) and
  * refitted. Flat blocks (low gradient energy) get a small weight so a
  * featureless sky or wall cannot drag the fit.
@@ -36,8 +46,11 @@ package com.visionstab.module;
  */
 public class MotionTracker {
 
-    static final int W = 320;
-    static final int H = 180;
+    public static final int LANDSCAPE_W = 320;
+    public static final int LANDSCAPE_H = 180;
+    public static final int PORTRAIT_W = 180;
+    public static final int PORTRAIT_H = 320;
+
     private static final int BLOCK = 16;
     private static final int HALF = BLOCK / 2;
     // 12 px at 320x180 = 3.75% of frame width per frame. A 16 px search was
@@ -49,17 +62,65 @@ public class MotionTracker {
     private static final int REFINE = 2;
     private static final int COARSE_STEP = 2;
     private static final int MAX_BLOCKS = 32;
-    // 7x4 block centres, symmetric about the frame centre so the rotation
-    // term of the fit is not biased by an off-centre sample cloud. Every
-    // centre keeps a HALF+SEARCH+REFINE+1 = 23 px rim inside the frame.
-    // (A 20-block / 3 px coarse variant ran ~25% faster but doubled the
-    // rotation noise on static scenes: not worth the stability.)
-    private static final int GRID_START_X = 28;
-    private static final int GRID_STEP_X = 44;
-    private static final int GRID_END_X = 292;
-    private static final int GRID_START_Y = 30;
-    private static final int GRID_STEP_Y = 40;
-    private static final int GRID_END_Y = 150;
+    // 7x4 / 4x7 block centres, symmetric about the frame centre so the
+    // rotation term of the fit is not biased by an off-centre sample cloud.
+    // Every centre keeps at least HALF+SEARCH+REFINE+1 = 23 px rim inside
+    // the frame.
+    private final int W;
+    private final int H;
+    private final int[] gridX;
+    private final int[] gridY;
+    // Coarse and refine candidate offsets sorted by distance from the centre.
+    private static final int[] COARSE_DX = new int[169];
+    private static final int[] COARSE_DY = new int[169];
+    private static final int[] REFINE_DX = new int[25];
+    private static final int[] REFINE_DY = new int[25];
+
+    static {
+        int n = 0;
+        for (int dy = -SEARCH; dy <= SEARCH; dy += COARSE_STEP) {
+            for (int dx = -SEARCH; dx <= SEARCH; dx += COARSE_STEP) {
+                COARSE_DX[n] = dx;
+                COARSE_DY[n] = dy;
+                n++;
+            }
+        }
+        sortByDistanceSquared(COARSE_DX, COARSE_DY, n);
+        n = 0;
+        for (int dy = -REFINE; dy <= REFINE; dy++) {
+            for (int dx = -REFINE; dx <= REFINE; dx++) {
+                REFINE_DX[n] = dx;
+                REFINE_DY[n] = dy;
+                n++;
+            }
+        }
+        sortByDistanceSquared(REFINE_DX, REFINE_DY, n);
+    }
+
+    private static void sortByDistanceSquared(int[] dxs, int[] dys, int n) {
+        for (int i = 1; i < n; i++) {
+            int x = dxs[i];
+            int y = dys[i];
+            int d2 = x * x + y * y;
+            int j = i - 1;
+            while (j >= 0) {
+                int ex = dxs[j];
+                int ey = dys[j];
+                if (ex * ex + ey * ey <= d2) break;
+                dxs[j + 1] = ex;
+                dys[j + 1] = ey;
+                j--;
+            }
+            dxs[j + 1] = x;
+            dys[j + 1] = y;
+        }
+    }
+
+    private static int[] grid(int start, int step, int count) {
+        int[] out = new int[count];
+        for (int i = 0; i < count; i++) out[i] = start + step * i;
+        return out;
+    }
 
     private static final float MAX_SHIFT = 0.06f;
     private static final float MAX_ROT = 0.05f;
@@ -111,7 +172,7 @@ public class MotionTracker {
     private static final float SIM_MIN_SCALE = 0.004f;
     private static final int SIM_INLIER_MARGIN = 3;
 
-    private final byte[] prevBuf = new byte[W * H];
+    private final byte[] prevBuf;
     private final float[] dxs = new float[MAX_BLOCKS];
     private final float[] dys = new float[MAX_BLOCKS];
     private final float[] sads = new float[MAX_BLOCKS];
@@ -144,6 +205,14 @@ public class MotionTracker {
     private float smoothA2;
     private float panSpeed;
     private long lastNanos;
+    // Last accepted motion in FBO pixels (used only to order the SAD search
+    // candidates; every candidate is still evaluated so the result is
+    // identical to an unordered search).
+    private float lastTx;
+    private float lastTy;
+    private float lastTh;
+    private float lastSc;
+    private boolean hasLastMotion;
 
     /** Diagnostics of the last processed frame (GL thread only). */
     int lastBlocks;
@@ -151,6 +220,33 @@ public class MotionTracker {
     float lastSad;
     /** Frames that failed matching/fit and eased out, since reset. */
     int failCount;
+
+    public MotionTracker() {
+        this(false);
+    }
+
+    public MotionTracker(boolean portrait) {
+        if (portrait) {
+            W = PORTRAIT_W;
+            H = PORTRAIT_H;
+            gridX = grid(24, 44, 4); // 24..156, symmetric about 90
+            gridY = grid(28, 44, 7); // 28..292, symmetric about 160
+        } else {
+            W = LANDSCAPE_W;
+            H = LANDSCAPE_H;
+            gridX = grid(28, 44, 7); // 28..292, symmetric about 160
+            gridY = grid(30, 40, 4); // 30..150, symmetric about 90
+        }
+        prevBuf = new byte[W * H];
+    }
+
+    public int width() {
+        return W;
+    }
+
+    public int height() {
+        return H;
+    }
 
     /** Drops all history and the current compensation (new camera session). */
     public synchronized void reset() {
@@ -165,21 +261,24 @@ public class MotionTracker {
         failCount = 0;
         panSpeed = 0f;
         lastNanos = 0L;
+        lastTx = lastTy = lastTh = lastSc = 0f;
+        hasLastMotion = false;
         motion[0] = motion[1] = motion[2] = 0f;
     }
 
     /**
-     * @param gray 320x180 grayscale frame, row 0 at the top of the cropped view
+     * @param gray width()*height() grayscale frame, row 0 at the top of the
+     *             cropped view
      * @param timestampNanos frame timestamp in nanoseconds
-     * @param cropX fraction of the buffer width covered by the FBO (<= 1)
-     * @param cropY fraction of the buffer height covered by the FBO (<= 1)
+     * @param cropX fraction of the buffer width covered by the tracking FBO (<= 1)
+     * @param cropY fraction of the buffer height covered by the tracking FBO (<= 1)
      * @return the shared {shiftS, shiftT, rot} array, or null on the first
      *         frame and on invalid input
      */
     public synchronized float[] process(byte[] gray, long timestampNanos, float cropX, float cropY) {
         if (gray == null || gray.length != W * H) return null;
-        if (!(cropX > 0f)) cropX = 1f;
-        if (!(cropY > 0f)) cropY = 1f;
+        if (!(cropX > 0f) || cropX > 1f) cropX = 1f;
+        if (!(cropY > 0f) || cropY > 1f) cropY = 1f;
         if (!hasPrev) {
             System.arraycopy(gray, 0, prevBuf, 0, gray.length);
             hasPrev = true;
@@ -197,15 +296,24 @@ public class MotionTracker {
             panSpeed *= 0.5f;
             velX = 0f;
             velY = 0f;
+            hasLastMotion = false;
             return fadeOut();
         }
         cropFx = cropX;
         cropFy = cropY;
+        // Auto-exposure changes brightness between frames when the phone
+        // moves; removing the global frame-to-frame brightness offset keeps
+        // SAD focused on geometry instead of exposure.
+        int bias = brightnessBias(prevBuf, gray);
 
         int count = 0;
-        for (int cy = GRID_START_Y; cy <= GRID_END_Y && count < MAX_BLOCKS; cy += GRID_STEP_Y) {
-            for (int cx = GRID_START_X; cx <= GRID_END_X && count < MAX_BLOCKS; cx += GRID_STEP_X) {
-                float[] m = blockMatch(prevBuf, gray, cx - HALF, cy - HALF);
+        for (int iy = 0; iy < gridY.length && count < MAX_BLOCKS; iy++) {
+            int cy = gridY[iy];
+            for (int ix = 0; ix < gridX.length && count < MAX_BLOCKS; ix++) {
+                int cx = gridX[ix];
+                float rx = cx - W * 0.5f;
+                float ry = cy - H * 0.5f;
+                float[] m = blockMatch(prevBuf, gray, cx - HALF, cy - HALF, bias, rx, ry);
                 if (m == null) continue;
                 dxs[count] = m[0];
                 dys[count] = m[1];
@@ -213,8 +321,8 @@ public class MotionTracker {
                 float tex = blockTexture(prevBuf, cx - HALF, cy - HALF);
                 float tw = tex / (tex + TEX_HALF);
                 weights[count] = tw * tw / (1f + m[2] * 0.15f);
-                rxs[count] = cx - W * 0.5f;
-                rys[count] = cy - H * 0.5f;
+                rxs[count] = rx;
+                rys[count] = ry;
                 count++;
             }
         }
@@ -338,6 +446,14 @@ public class MotionTracker {
             if (inl < 8) { failCount++; return fadeOut(); }
         }
         if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) { failCount++; return fadeOut(); }
+
+        // Remember the accepted rigid/similarity motion for the next frame's
+        // search ordering (prediction only; it does not alter the fit).
+        lastTx = tx;
+        lastTy = ty;
+        lastTh = th;
+        lastSc = sc;
+        hasLastMotion = true;
 
         float dS = clamp(tx / W * cropFx, MAX_STEP_SHIFT);
         float dT = clamp(ty / H * cropFy, MAX_STEP_SHIFT);
@@ -517,19 +633,56 @@ public class MotionTracker {
         return true;
     }
 
-    private float[] blockMatch(byte[] prevImg, byte[] currImg, int ox, int oy) {
+    /**
+     * Mean brightness difference (curr - prev) sampled on a coarse lattice.
+     * Adding this to (prev - curr) before taking abs() removes global
+     * auto-exposure drift between frames.
+     */
+    private int brightnessBias(byte[] prev, byte[] curr) {
+        long diff = 0;
+        int n = 0;
+        for (int i = 0; i < prev.length; i += 8) {
+            diff += (curr[i] & 0xff) - (prev[i] & 0xff);
+            n++;
+        }
+        if (n == 0) return 0;
+        long bias = Math.round((double) diff / (double) n);
+        if (bias > 127) bias = 127;
+        if (bias < -127) bias = -127;
+        return (int) bias;
+    }
+
+    private float[] blockMatch(byte[] prevImg, byte[] currImg, int ox, int oy,
+                               int bias, float rx, float ry) {
+        int predDx = 0;
+        int predDy = 0;
+        if (hasLastMotion) {
+            predDx = evenOffset(lastTx + lastSc * rx - lastTh * ry);
+            predDy = evenOffset(lastTy + lastTh * rx + lastSc * ry);
+        }
         int bestSad = Integer.MAX_VALUE;
         int bestDx = 0;
         int bestDy = 0;
-        for (int dy = -SEARCH; dy <= SEARCH; dy += COARSE_STEP) {
-            int cy = oy + dy;
-            for (int dx = -SEARCH; dx <= SEARCH; dx += COARSE_STEP) {
-                int sad = sadCoarse(prevImg, currImg, ox, oy, ox + dx, cy, bestSad);
-                if (sad < bestSad) {
-                    bestSad = sad;
-                    bestDx = dx;
-                    bestDy = dy;
-                }
+        // Evaluate the predicted offset first so the early-exit threshold is
+        // tight from the first candidate. Ordering does not change the result:
+        // a candidate whose partial SAD already reaches the current best can
+        // never win.
+        int first = sadCoarse(prevImg, currImg, ox, oy, ox + predDx, oy + predDy,
+                Integer.MAX_VALUE, bias);
+        if (first < bestSad) {
+            bestSad = first;
+            bestDx = predDx;
+            bestDy = predDy;
+        }
+        for (int k = 0; k < COARSE_DX.length; k++) {
+            int dx = COARSE_DX[k];
+            int dy = COARSE_DY[k];
+            if (dx == predDx && dy == predDy) continue;
+            int sad = sadCoarse(prevImg, currImg, ox, oy, ox + dx, oy + dy, bestSad, bias);
+            if (sad < bestSad) {
+                bestSad = sad;
+                bestDx = dx;
+                bestDy = dy;
             }
         }
         if (bestSad == Integer.MAX_VALUE) return null;
@@ -537,32 +690,44 @@ public class MotionTracker {
         int fullBest = Integer.MAX_VALUE;
         int fx = bestDx;
         int fy = bestDy;
-        for (int dy = -REFINE; dy <= REFINE; dy++) {
-            for (int dx = -REFINE; dx <= REFINE; dx++) {
-                int sad = sadFull(prevImg, currImg, ox, oy, ox + bestDx + dx, oy + bestDy + dy, fullBest);
-                if (sad < fullBest) {
-                    fullBest = sad;
-                    fx = bestDx + dx;
-                    fy = bestDy + dy;
-                }
+        // Centre-out order makes the full 5x5 refinement exact while letting
+        // the early-exit bound reject distant offsets after a few pixels.
+        for (int k = 0; k < REFINE_DX.length; k++) {
+            int dx = REFINE_DX[k];
+            int dy = REFINE_DY[k];
+            int sad = sadFull(prevImg, currImg, ox, oy, ox + bestDx + dx, oy + bestDy + dy,
+                    fullBest, bias);
+            if (sad < fullBest) {
+                fullBest = sad;
+                fx = bestDx + dx;
+                fy = bestDy + dy;
             }
         }
         if (fullBest == Integer.MAX_VALUE) return null;
 
-        float subX = subpixel(prevImg, currImg, ox, oy, fx, fy, fullBest, true);
-        float subY = subpixel(prevImg, currImg, ox, oy, fx, fy, fullBest, false);
+        float subX = subpixel(prevImg, currImg, ox, oy, fx, fy, fullBest, true, bias);
+        float subY = subpixel(prevImg, currImg, ox, oy, fx, fy, fullBest, false, bias);
         motion[0] = fx + subX;
         motion[1] = fy + subY;
         motion[2] = fullBest / (float) (BLOCK * BLOCK);
         return motion;
     }
 
-    private static float subpixel(byte[] prevImg, byte[] currImg, int ox, int oy,
-                                  int dx, int dy, int bestSad, boolean xAxis) {
+    private static int evenOffset(float v) {
+        if (Float.isNaN(v)) return 0;
+        int r = Math.round(v / COARSE_STEP);
+        int off = r * COARSE_STEP;
+        if (off > SEARCH) off = SEARCH;
+        if (off < -SEARCH) off = -SEARCH;
+        return off;
+    }
+
+    private float subpixel(byte[] prevImg, byte[] currImg, int ox, int oy,
+                                  int dx, int dy, int bestSad, boolean xAxis, int bias) {
         int sadMinus = sadFull(prevImg, currImg, ox, oy,
-                ox + dx + (xAxis ? -1 : 0), oy + dy + (xAxis ? 0 : -1), Integer.MAX_VALUE);
+                ox + dx + (xAxis ? -1 : 0), oy + dy + (xAxis ? 0 : -1), Integer.MAX_VALUE, bias);
         int sadPlus = sadFull(prevImg, currImg, ox, oy,
-                ox + dx + (xAxis ? 1 : 0), oy + dy + (xAxis ? 0 : 1), Integer.MAX_VALUE);
+                ox + dx + (xAxis ? 1 : 0), oy + dy + (xAxis ? 0 : 1), Integer.MAX_VALUE, bias);
         int denom = sadMinus - 2 * bestSad + sadPlus;
         if (denom <= 0) return 0f;
         float offset = 0.5f * (sadMinus - sadPlus) / denom;
@@ -571,31 +736,32 @@ public class MotionTracker {
         return offset;
     }
 
-    /** SAD on a 4x4 lattice (every 4th pixel) of the 16x16 block. */
-    private static int sadCoarse(byte[] prevImg, byte[] currImg,
-                                 int prevX, int prevY, int currX, int currY, int limit) {
+    private int sadCoarse(byte[] prevImg, byte[] currImg,
+                          int prevX, int prevY, int currX, int currY, int limit, int bias) {
         int sum = 0;
         for (int y = 1; y < BLOCK; y += 4) {
             int prevRow = (prevY + y) * W + prevX;
             int currRow = (currY + y) * W + currX;
             for (int x = 1; x < BLOCK; x += 4) {
-                int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff);
-                sum += d < 0 ? -d : d;
+                int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff) + bias;
+                d = d < 0 ? -d : d;
+                sum += d;
                 if (sum >= limit) return limit;
             }
         }
         return sum;
     }
 
-    private static int sadFull(byte[] prevImg, byte[] currImg,
-                               int prevX, int prevY, int currX, int currY, int limit) {
+    private int sadFull(byte[] prevImg, byte[] currImg,
+                        int prevX, int prevY, int currX, int currY, int limit, int bias) {
         int sum = 0;
         for (int y = 0; y < BLOCK; y++) {
             int prevRow = (prevY + y) * W + prevX;
             int currRow = (currY + y) * W + currX;
             for (int x = 0; x < BLOCK; x++) {
-                int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff);
-                sum += d < 0 ? -d : d;
+                int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff) + bias;
+                d = d < 0 ? -d : d;
+                sum += d;
             }
             if (sum >= limit) return limit;
         }
@@ -607,7 +773,7 @@ public class MotionTracker {
      * reference frame (0..255 scale). Flat surfaces give near-zero values,
      * textured ones tens; used to down-weight unreliable matches.
      */
-    private static float blockTexture(byte[] img, int ox, int oy) {
+    private float blockTexture(byte[] img, int ox, int oy) {
         int sum = 0;
         int n = 0;
         for (int y = 0; y < BLOCK; y += 2) {

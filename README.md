@@ -291,6 +291,77 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
         the table now has 45 rows. `scripts/scope_all.sh` reproduces the
         setup on any Vector-TS device.
 
+- [x] Phase 2.2.0 (0.4.0):
+      - **Portrait tracking uses the full vertical field.** The tracker now
+        has two square-pixel geometries: 320x180 landscape and 180x320
+        portrait with a 4x7 block grid. Previously portrait buffers were
+        centre-cropped to the landscape 16:9 band (only ~31.6 % of their
+        vertical field was tracked). The tracking FBO is allocated 320x320
+        and the readback/crop shader adapts to the active geometry
+        (aspect-preserving centre crop only when the buffer is not 9:16).
+      - **Motion-time and GL-thread performance.**
+        * Coarse/refine SAD candidates are ordered centre-out and the motion
+          predicted from the previous accepted frame is evaluated first, so
+          the exact early-exit bound is tight immediately (same search
+          result, fewer pixel comparisons).
+        * Auto-exposure brightness drift is removed before SAD via a global
+          frame-to-frame bias; blocks with low gradient energy keep a small
+          weight.
+        * The GL thread runs at `THREAD_PRIORITY_DISPLAY`.
+        * `createProxy` timeout/cancellation cannot leave orphan textures;
+          stale-proxy teardown is queued on the GL handler instead of
+          blocking the caller up to 500 ms, and is ordered before the new
+          proxy creation (WhatsApp hot camera flip still works).
+        * Callbacks guard against a released proxy and the tracking FBO is
+          always unbound in `finally`, so a render error cannot leak FBO
+          state into the next draw.
+      - **Lifecycle / robustness / universal Camera2 coverage.**
+        * All Surface/SurfaceTexture/MediaRecorder/MediaCodec caches in
+          `MainHook` are synchronized `WeakHashMap`s with weak back-references
+          where values point at keys; renderer-owned proxy
+          SurfaceTextures/Surfaces are excluded from size-tracking hooks.
+        * `addTarget` may create/look up a proxy; `removeTarget` is
+          lookup-only. Creation is serialized so concurrent hooks cannot
+          create duplicate proxies.
+        * Session hooks no longer mutate the caller's
+          `OutputConfiguration` objects. They build copies (hidden copy
+          constructor with public/reflection-field fallback) and new
+          `SessionConfiguration` objects preserving input configuration,
+          session parameters and color space. HDR/dynamic-range output
+          configurations and HDR session color spaces pass through untouched
+          (unless a proxy already exists for the surface), preserving
+          HDR/10-bit behavior.
+        * Formats are allow-listed for proxying (PRIVATE, RGBA/RGBX/RGB565,
+          plus unknown surfaces only when preview/encoder/Camera1/
+          SurfaceTexture-backed). JPEG/YUV/RAW ImageReader outputs and other
+          formats pass through.
+        * `SurfaceUtils` queries now use the hooked app's class loader
+          instead of the module's class loader.
+        * `MediaCodec.configure` sizes and `createInputSurface` surfaces are
+          tracked; HDR/10-bit encoder surfaces (BT2020, PQ/HLG transfer,
+          HDR static/10+ info, `bit-depth > 8`, HEVC/VP9/AV1 10-bit profiles)
+          pass through untouched. MediaRecorder surfaces also learn their
+          size if `setVideoSize` is called after `getSurface`.
+      - **Universal scope automation.** `scripts/scope_all.sh` now supports a
+        user id argument, finds the Vector CLI at `/data/adb/lspd/cli` or
+        `/data/adb/lspd/bin/cli`, enables the module, batches `scope add`,
+        and looks for `sqlite3` in PATH/LSPosed/root-manager/Termux paths
+        before writing `auto_include`. The module UI adds an «Aplicar alcance
+        universal (root)» button that runs the same script via `su` and shows
+        the result. The module version fallback was fixed and Zoom's scope
+        package corrected to `us.zoom.videomeetings`.
+      - Known limits: Camera1 recording is still not stabilized (preview
+        only); HDR/10-bit encoder and HDR camera output streams are passed
+        through rather than stabilized; `auto_include` needs a `sqlite3`
+        binary available to root (otherwise the current scope is applied
+        and the button reports a warning).
+      - Verification: all Java sources compile with `javac` (API 34 + Xposed
+        API 82). MotionTracker and the zoom/coverage math were exercised with
+        a local synthetic probe (landscape/portrait shake, band-mask +
+        exposure, pure shake; 71-82% jitter reduction, 0 failed frames; all
+        zoom/coverage checks pass). Full Android/Gradle build and on-device
+        EGL/camera behavior still need CI and device testing.
+
 ## Install
 
 1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
@@ -301,17 +372,25 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
    - LSPosed manager: add every app that uses the camera (or add them one
      by one). The module hooks every Camera2/Camera1 preview target in
      whichever process it is loaded into.
-   - Vector-TS / scripted, all camera-capable apps on user 0:
-     ```sh
-     su -c 'sh scripts/scope_all.sh'
-     ```
-     The script enumerates every package declaring
-     `android.permission.CAMERA`, calls `/data/adb/lspd/cli scope add`
-     for them and writes the `auto_include` row (the CLI equivalent of
-     the manager's "include new apps" toggle). Verified on this device:
-     44 packages + auto_include 32|0. Stock LSPosed has no CLI: use the
-     manager's recommended scope from `xposed_scope` and add the camera
-     apps you use.
+   - Vector / Vector-TS, all camera-capable apps on user 0 (no per-app
+     selection):
+     * In the VisionStab app, tap **«Aplicar alcance universal (root)»**
+       (runs the bundled `scope_all.sh` via `su` and shows the result), or
+       run from a root shell:
+       ```sh
+       su -c 'sh scripts/scope_all.sh'
+       # optional user id: su -c 'sh scripts/scope_all.sh 10'
+       ```
+     The script enables the module, enumerates every package declaring
+     `android.permission.CAMERA` for the user, calls
+     `/data/adb/lspd/cli scope add` in batches, and writes the
+     `auto_include` row (the CLI equivalent of the manager's "include new
+     apps" toggle). `auto_include` needs a `sqlite3` binary accessible to
+     root (it checks PATH, LSPosed/root-manager dirs and Termux); without
+     it the current camera apps are still added and the script/button warns
+     that new installs will not be included automatically. Stock LSPosed
+     has no CLI: use the manager's recommended scope from `xposed_scope` and
+     add the camera apps you use.
    Force-stop the app (or just reopen it) after it enters the scope;
    scope changes apply to new processes and need no reboot.
 4. Logs: `adb logcat | grep VisionStab` (tag `Xposed`).
@@ -322,4 +401,5 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
 
 ## Build
 
-Requires JDK 17 and Android SDK 34. `./gradlew assembleDebug`
+Requires JDK 17 and Android SDK 34. `gradle assembleDebug` (or use the
+GitHub Actions workflow, which builds the debug APK).

@@ -1,25 +1,34 @@
 package com.visionstab.module;
 
-import android.hardware.camera2.params.OutputConfiguration;
-import android.hardware.camera2.params.SessionConfiguration;
 import android.graphics.Canvas;
 import android.graphics.ImageFormat;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.InputConfiguration;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.media.ImageReader;
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -29,21 +38,26 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * VisionStab LSPosed module (phase 2).
+ * VisionStab LSPosed module.
  *
  * Strategy: intercept Camera2 at the two points every app (including
  * CameraX, which sits on top of Camera2) must pass through:
- *   1. CaptureRequest.Builder.addTarget/removeTarget  -> targets become proxies
- *   2. CameraDeviceImpl.createCaptureSession*         -> session outputs become proxies
+ *   1. CaptureRequest.Builder.addTarget/removeTarget: targets become proxies.
+ *      removeTarget only looks up existing mappings, it never creates one.
+ *   2. CameraDeviceImpl.createCaptureSession*: session outputs become proxies,
+ *      using copied OutputConfiguration/SessionConfiguration objects so the
+ *      app's cached configurations are never mutated.
  * Frames produced by the HAL into a proxy SurfaceTexture are rendered by
  * GlProxyRenderer into the app's original Surface with the stabilization
- * transform applied. Streams whose format cannot be rendered through EGL
- * (JPEG / plain YUV ImageReader stills) are passed through untouched.
+ * transform applied. Formats that cannot be consumed through EGL (JPEG/YUV
+ * ImageReader, RAW, HEIC, HDR/10-bit encoders, ...) pass through untouched.
  *
- * The module is scoped per app in the LSPosed manager; inside the module UI
- * an on/off switch (shared preference "enabled", read through LSPosed's
- * XSharedPreferences) decides whether new camera surfaces are proxied.
- * Surfaces already proxied keep running until their camera session ends.
+ * Camera1 preview (setPreviewDisplay / setPreviewTexture) is proxied too;
+ * Camera1 still capture and MediaRecorder recording are not stabilized.
+ *
+ * All per-surface bookkeeping uses synchronized WeakHashMaps so surfaces
+ * released by apps are never kept alive by the module. Renderer-owned proxy
+ * SurfaceTextures/Surfaces are excluded from size-tracking hooks.
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -55,68 +69,61 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private GlProxyRenderer renderer;
     private String currentPackage = "";
-    private boolean disabledLogged;
-    private boolean prefUnreadableLogged;
+    private volatile ClassLoader appClassLoader;
+    private volatile boolean disabledLogged;
+    private volatile boolean prefUnreadableLogged;
+    private volatile boolean surfaceUtilsFailLogged;
+    private volatile boolean ocCopyFailLogged;
     /** Compensation gain 0..1 from the last prefs read, applied to new proxies. */
     private float pendingStrength = 1f;
-    private final Map<Surface, Surface> origToProxy =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private final Map<Surface, Surface> proxyToOrig =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private final Map<Surface, GlProxyRenderer.Proxy> origProxyObj =
-            Collections.synchronizedMap(new IdentityHashMap<>());
+
+    /**
+     * Single lock for all weak maps below. Never held across renderer calls
+     * that wait on the GL thread (createProxy/releaseProxy), to avoid
+     * deadlocks with the GL thread's release callback.
+     */
+    private final Object mapLock = new Object();
+    /** Serializes proxy creation so each original Surface gets one proxy. */
+    private final Object creationLock = new Object();
+
+    private final Map<Surface, Surface> origToProxy = new WeakHashMap<>();
+    private final Map<Surface, Surface> proxyToOrig = new WeakHashMap<>();
+    private final Map<Surface, WeakReference<GlProxyRenderer.Proxy>> origProxyObj = new WeakHashMap<>();
     private final Set<Surface> passthrough =
-            Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
-    private final Map<Surface, Integer> surfaceFormatCache =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private final Map<Surface, Boolean> previewCache =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private final Map<Surface, Boolean> encoderCache =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private boolean surfaceUtilsFailLogged;
-    // Default buffer size per original Surface, learned from
-    // SurfaceTexture.setDefaultBufferSize / MediaRecorder.setVideoSize /
-    // OutputConfiguration sizes. Critical: a proxy SurfaceTexture with a
-    // 0x0 default size makes the HAL pick wrong stream sizes and makes
-    // getTransformMatrix produce a bogus rotation/scale.
-    private final Map<Surface, int[]> surfaceSizes =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private final Map<SurfaceTexture, Surface> textureToSurface =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    // Reverse lookup for the same relation: which SurfaceTexture a given
-    // Surface wraps. Needed to detect an app re-wrapping an existing
-    // SurfaceTexture in a new Surface (WhatsApp camera flip) and tear down
-    // the stale proxy before attaching a new EGL window surface to it.
-    private final Map<Surface, SurfaceTexture> surfaceTextureOf =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private final Map<Object, int[]> recorderSizes =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    // Camera1 (android.hardware.Camera): app SurfaceTexture -> the Surface we
-    // wrap around it as the renderer's target, plus the last buffer size the
-    // app set on that SurfaceTexture and the last Parameters.setPreviewSize.
-    private final Map<SurfaceTexture, Surface> camera1Surfaces =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-    private final Map<SurfaceTexture, int[]> surfaceTextureSizes =
-            Collections.synchronizedMap(new IdentityHashMap<>());
+            Collections.newSetFromMap(new WeakHashMap<Surface, Boolean>());
+    private final Map<Surface, Integer> surfaceFormatCache = new WeakHashMap<>();
+    private final Map<Surface, Boolean> previewCache = new WeakHashMap<>();
+    private final Map<Surface, Boolean> encoderCache = new WeakHashMap<>();
+    private final Map<Surface, int[]> surfaceSizes = new WeakHashMap<>();
+    private final Map<SurfaceTexture, WeakReference<Surface>> textureToSurface = new WeakHashMap<>();
+    private final Map<Surface, WeakReference<SurfaceTexture>> surfaceTextureOf = new WeakHashMap<>();
+    private final Map<Object, int[]> recorderSizes = new WeakHashMap<>();
+    private final Map<Surface, WeakReference<Object>> recorderSurfaces = new WeakHashMap<>();
+    private final Map<Object, int[]> codecSizes = new WeakHashMap<>();
+    private final Map<Object, Boolean> codecHdr = new WeakHashMap<>();
+    private final Map<SurfaceTexture, WeakReference<Surface>> camera1Surfaces = new WeakHashMap<>();
+    private final Map<SurfaceTexture, int[]> surfaceTextureSizes = new WeakHashMap<>();
     private final Set<SurfaceTexture> proxyTextures =
-            Collections.newSetFromMap(Collections.synchronizedMap(new IdentityHashMap<>()));
+            Collections.newSetFromMap(new WeakHashMap<SurfaceTexture, Boolean>());
     private volatile int camera1PreviewW;
     private volatile int camera1PreviewH;
-    /** Set around proxyFor() from the Camera1 texture path so the proxy is a
-     *  tracking candidate even when SurfaceUtils does not classify the
-     *  app's SurfaceTexture wrapper as a preview surface. */
+    /** True while proxyFor() is called for a Camera1 preview target. */
     private final ThreadLocal<Boolean> camera1PreviewHint = new ThreadLocal<>();
+
+    private static volatile Field sStDefaultWidth;
+    private static volatile Field sStDefaultHeight;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        // Universal: no package whitelist. LSPosed scope selection in the
-        // manager decides which apps get injection; hooks only fire when
-        // camera APIs are actually used. Skip system_server and ourselves.
+        // Universal: no package whitelist. LSPosed scope selection decides
+        // which apps get injection; hooks only fire when camera APIs are
+        // actually used. Skip system_server and ourselves.
         if ("android".equals(lpparam.packageName)
                 || "com.visionstab.module".equals(lpparam.packageName)) {
             return;
         }
         currentPackage = lpparam.packageName;
+        appClassLoader = lpparam.classLoader;
         log("loaded into " + lpparam.packageName);
 
         ClassLoader cl = lpparam.classLoader;
@@ -125,27 +132,40 @@ public class MainHook implements IXposedHookLoadPackage {
         try {
             Class<?> builderCls = XposedHelpers.findClass(
                     "android.hardware.camera2.CaptureRequest$Builder", cl);
-            XC_MethodHook surfaceSwap = new XC_MethodHook() {
+            XC_MethodHook addHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     if (param.args.length > 0 && param.args[0] instanceof Surface) {
                         try {
-                            param.args[0] = proxyFor((Surface) param.args[0]);
+                            param.args[0] = proxyFor((Surface) param.args[0], 0, 0);
                         } catch (Throwable t) {
-                            log("builder hook proxy failed, keeping original: " + t);
+                            log("builder addTarget hook failed, keeping original: " + t);
                         }
                     }
                 }
             };
-            XposedBridge.hookAllMethods(builderCls, "addTarget", surfaceSwap);
-            XposedBridge.hookAllMethods(builderCls, "removeTarget", surfaceSwap);
+            XC_MethodHook removeHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length > 0 && param.args[0] instanceof Surface) {
+                        try {
+                            param.args[0] = lookupProxyForRemove((Surface) param.args[0]);
+                        } catch (Throwable t) {
+                            log("builder removeTarget hook failed, keeping original: " + t);
+                        }
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(builderCls, "addTarget", addHook);
+            XposedBridge.hookAllMethods(builderCls, "removeTarget", removeHook);
             log("builder hooks installed");
         } catch (Throwable t) {
             log("builder hook failed: " + t);
         }
 
         // 1a) Track each Surface's default buffer size so proxies can be
-        // created with the same size (see surfaceSizes comment).
+        // created with the same size. Renderer-owned proxy surfaces are
+        // excluded so applySize does not feed back into these maps.
         try {
             Class<?> stCls = XposedHelpers.findClass("android.graphics.SurfaceTexture", cl);
             XposedBridge.hookAllMethods(stCls, "setDefaultBufferSize", new XC_MethodHook() {
@@ -158,31 +178,26 @@ public class MainHook implements IXposedHookLoadPackage {
                     int h = (Integer) param.args[1];
                     if (w <= 0 || h <= 0) return;
                     SurfaceTexture tex = (SurfaceTexture) param.thisObject;
-                    surfaceTextureSizes.put(tex, new int[]{w, h});
-                    Surface s = textureToSurface.get(tex);
-                    if (s != null) surfaceSizes.put(s, new int[]{w, h});
+                    if (GlProxyRenderer.isInternalTexture(tex)) return;
+                    recordSurfaceTextureSize(tex, w, h);
                 }
             });
             XposedBridge.hookAllConstructors(Surface.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                    if (param.args.length >= 1 && param.args[0] instanceof SurfaceTexture) {
-                        SurfaceTexture tex = (SurfaceTexture) param.args[0];
-                        Surface surf = (Surface) param.thisObject;
-                        textureToSurface.put(tex, surf);
-                        surfaceTextureOf.put(surf, tex);
-                        try {
-                            Field wf = SurfaceTexture.class.getDeclaredField("mDefaultWidth");
-                            Field hf = SurfaceTexture.class.getDeclaredField("mDefaultHeight");
-                            wf.setAccessible(true);
-                            hf.setAccessible(true);
-                            int w = wf.getInt(tex);
-                            int h = hf.getInt(tex);
-                            if (w > 0 && h > 0) {
-                                surfaceSizes.put(surf, new int[]{w, h});
-                                surfaceTextureSizes.put(tex, new int[]{w, h});
-                            }
-                        } catch (Throwable ignored) {
+                    if (param.args.length < 1 || !(param.args[0] instanceof SurfaceTexture)) return;
+                    SurfaceTexture tex = (SurfaceTexture) param.args[0];
+                    if (GlProxyRenderer.isInternalTexture(tex)) return;
+                    Surface surf = (Surface) param.thisObject;
+                    synchronized (mapLock) {
+                        putWeak(textureToSurface, tex, surf);
+                        putWeak(surfaceTextureOf, surf, tex);
+                    }
+                    int[] size = readDefaultTextureSize(tex);
+                    if (size != null) {
+                        synchronized (mapLock) {
+                            surfaceSizes.put(surf, size);
+                            surfaceTextureSizes.put(tex, size);
                         }
                     }
                 }
@@ -192,6 +207,7 @@ public class MainHook implements IXposedHookLoadPackage {
             log("surface size tracking failed: " + t);
         }
 
+        // 1a-bis) MediaRecorder sizes and encoder classification.
         try {
             Class<?> recCls = XposedHelpers.findClass("android.media.MediaRecorder", cl);
             XposedBridge.hookAllMethods(recCls, "setVideoSize", new XC_MethodHook() {
@@ -199,8 +215,26 @@ public class MainHook implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     if (param.args.length >= 2
                             && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
-                        recorderSizes.put(param.thisObject,
-                                new int[]{(Integer) param.args[0], (Integer) param.args[1]});
+                        int w = (Integer) param.args[0];
+                        int h = (Integer) param.args[1];
+                        if (w > 0 && h > 0) {
+                            synchronized (mapLock) {
+                                recorderSizes.put(param.thisObject, new int[]{w, h});
+                                // Apps may call getSurface() before setVideoSize().
+                                // Update any surface already handed out for it.
+                                Iterator<Map.Entry<Surface, WeakReference<Object>>> it =
+                                        recorderSurfaces.entrySet().iterator();
+                                while (it.hasNext()) {
+                                    Map.Entry<Surface, WeakReference<Object>> e = it.next();
+                                    Object rec = e.getValue() != null ? e.getValue().get() : null;
+                                    if (rec == null) {
+                                        it.remove();
+                                    } else if (rec == param.thisObject) {
+                                        surfaceSizes.put(e.getKey(), new int[]{w, h});
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -208,13 +242,15 @@ public class MainHook implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     Object result = param.getResult();
-                    int[] sz = recorderSizes.get(param.thisObject);
-                    if (result instanceof Surface && sz != null) {
-                        surfaceSizes.put((Surface) result, sz);
+                    if (!(result instanceof Surface)) return;
+                    Surface s = (Surface) result;
+                    synchronized (mapLock) {
+                        int[] sz = recorderSizes.get(param.thisObject);
+                        if (sz != null) surfaceSizes.put(s, sz);
+                        putWeak(recorderSurfaces, s, param.thisObject);
+                        encoderCache.put(s, true);
                     }
-                    if (result instanceof Surface) {
-                        log("encoder surface (MediaRecorder) created");
-                    }
+                    log("encoder surface (MediaRecorder) created");
                 }
             });
             log("recorder size tracking installed");
@@ -222,15 +258,51 @@ public class MainHook implements IXposedHookLoadPackage {
             log("recorder size tracking failed: " + t);
         }
 
+        // 1a-ter) MediaCodec: sizes from configure(), and HDR/10-bit encoder
+        // input surfaces pass through untouched so 10-bit/HDR recording is
+        // not downgraded through the 8-bit EGL proxy.
         try {
             Class<?> codecCls = XposedHelpers.findClass("android.media.MediaCodec", cl);
+            XposedBridge.hookAllMethods(codecCls, "configure", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    MediaFormat format = null;
+                    for (Object arg : param.args) {
+                        if (arg instanceof MediaFormat) {
+                            format = (MediaFormat) arg;
+                            break;
+                        }
+                    }
+                    int w = format != null ? getFormatInt(format, MediaFormat.KEY_WIDTH, 0) : 0;
+                    int h = format != null ? getFormatInt(format, MediaFormat.KEY_HEIGHT, 0) : 0;
+                    boolean hdr = isHdrOr10BitFormat(format);
+                    synchronized (mapLock) {
+                        codecSizes.put(param.thisObject, new int[]{w, h});
+                        codecHdr.put(param.thisObject, hdr);
+                    }
+                    if (hdr) log("MediaCodec configured HDR/10-bit; input surface will pass through");
+                }
+            });
             XposedBridge.hookAllMethods(codecCls, "createInputSurface", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     Object result = param.getResult();
-                    if (result instanceof Surface) {
-                        log("encoder surface (MediaCodec) created");
+                    if (!(result instanceof Surface)) return;
+                    Surface surface = (Surface) result;
+                    int[] sz;
+                    boolean hdr;
+                    synchronized (mapLock) {
+                        sz = codecSizes.get(param.thisObject);
+                        hdr = Boolean.TRUE.equals(codecHdr.get(param.thisObject));
+                        encoderCache.put(surface, true);
+                        if (sz != null && sz[0] > 0 && sz[1] > 0) {
+                            surfaceSizes.put(surface, sz);
+                        }
+                        if (hdr) passthrough.add(surface);
                     }
+                    log("encoder surface (MediaCodec) created"
+                            + (sz != null && sz[0] > 0 ? " " + sz[0] + "x" + sz[1] : "")
+                            + (hdr ? " (HDR/10-bit passthrough)" : ""));
                 }
             });
             log("MediaCodec encoder hook installed");
@@ -239,8 +311,8 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         // 1b) ImageReader surfaces (YUV/JPEG stills and analysis) must never
-        // be substituted: a SurfaceTexture proxy negotiates RGBA and the
-        // app crashes on format mismatch. Mark them passthrough at creation.
+        // be substituted: a SurfaceTexture proxy negotiates RGBA/PRIVATE and
+        // the app crashes or never receives images. Mark them passthrough.
         try {
             Class<?> readerCls = XposedHelpers.findClass("android.media.ImageReader", cl);
             XposedBridge.hookAllMethods(readerCls, "newInstance", new XC_MethodHook() {
@@ -249,11 +321,11 @@ public class MainHook implements IXposedHookLoadPackage {
                     Object reader = param.getResult();
                     if (reader == null) return;
                     try {
-                        Field f = reader.getClass().getDeclaredField("mSurface");
+                        Field f = ImageReader.class.getDeclaredField("mSurface");
                         f.setAccessible(true);
                         Object s = f.get(reader);
                         if (s instanceof Surface) {
-                            passthrough.add((Surface) s);
+                            markPassthroughSurface((Surface) s);
                             log("ImageReader surface marked passthrough");
                         }
                     } catch (Throwable t) {
@@ -266,7 +338,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     Object result = param.getResult();
                     if (result instanceof Surface) {
-                        passthrough.add((Surface) result);
+                        markPassthroughSurface((Surface) result);
                         log("ImageReader getSurface marked passthrough");
                     }
                 }
@@ -276,11 +348,7 @@ public class MainHook implements IXposedHookLoadPackage {
             log("ImageReader hook failed: " + t);
         }
 
-        // 1c) Camera1 (android.hardware.Camera) preview. Legacy API still
-        // used by older apps: setPreviewDisplay(holder) is Java and hands
-        // holder.getSurface() to the native camera; setPreviewTexture(st)
-        // is a native method that receives the SurfaceTexture directly.
-        // Both preview targets are replaced by a proxy; still capture and
+        // 1c) Camera1 preview (android.hardware.Camera). Still capture and
         // MediaRecorder recording streams are not touched.
         try {
             Class<?> cam1Cls = XposedHelpers.findClass("android.hardware.Camera", cl);
@@ -292,7 +360,13 @@ public class MainHook implements IXposedHookLoadPackage {
                         SurfaceHolder holder = (SurfaceHolder) param.args[0];
                         Surface orig = holder.getSurface();
                         if (orig == null || !orig.isValid()) return;
-                        Surface proxy = proxyFor(orig);
+                        Surface proxy;
+                        camera1PreviewHint.set(Boolean.TRUE);
+                        try {
+                            proxy = proxyFor(orig, camera1PreviewW, camera1PreviewH);
+                        } finally {
+                            camera1PreviewHint.remove();
+                        }
                         if (proxy != null && proxy != orig) {
                             param.args[0] = new ProxySurfaceHolder(holder, proxy);
                             log("camera1 preview display proxied");
@@ -309,7 +383,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (param.args.length < 1 || !(param.args[0] instanceof SurfaceTexture)) return;
                     try {
                         SurfaceTexture appTex = (SurfaceTexture) param.args[0];
-                        if (proxyTextures.contains(appTex)) return;
+                        synchronized (mapLock) {
+                            if (proxyTextures.contains(appTex)) return;
+                        }
                         Surface target = camera1SurfaceFor(appTex);
                         if (target == null) return;
                         int[] hint = camera1PreviewSize(appTex);
@@ -320,10 +396,15 @@ public class MainHook implements IXposedHookLoadPackage {
                         } finally {
                             camera1PreviewHint.remove();
                         }
-                        GlProxyRenderer.Proxy p = origProxyObj.get(target);
+                        GlProxyRenderer.Proxy p;
+                        synchronized (mapLock) {
+                            p = getWeak(origProxyObj, target);
+                        }
                         if (proxy != null && proxy != target
-                                && p != null && p.surfaceTexture != null) {
-                            proxyTextures.add(p.surfaceTexture);
+                                && p != null && !p.released && p.surfaceTexture != null) {
+                            synchronized (mapLock) {
+                                proxyTextures.add(p.surfaceTexture);
+                            }
                             param.args[0] = p.surfaceTexture;
                             log("camera1 preview texture proxied " + hint[0] + "x" + hint[1]);
                         }
@@ -371,7 +452,11 @@ public class MainHook implements IXposedHookLoadPackage {
                                 log("session list rewire failed: " + t);
                             }
                         } else if (arg instanceof SessionConfiguration) {
-                            processSessionArg(arg);
+                            try {
+                                param.args[i] = rewireSession((SessionConfiguration) arg);
+                            } catch (Throwable t) {
+                                log("session config rewire failed: " + t);
+                            }
                         }
                     }
                 }
@@ -379,155 +464,508 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(implCls, "createCaptureSession", sessionHook);
             XposedBridge.hookAllMethods(implCls, "createCaptureSessionByOutputConfigurations", sessionHook);
             XposedBridge.hookAllMethods(implCls, "createCustomCaptureSession", sessionHook);
-            // High-speed (slow-motion) and reprocessable (YUV round-trip) sessions.
             XposedBridge.hookAllMethods(implCls, "createConstrainedHighSpeedCaptureSession", sessionHook);
             XposedBridge.hookAllMethods(implCls, "createReprocessableCaptureSession", sessionHook);
             XposedBridge.hookAllMethods(implCls, "createReprocessableCaptureSessionByConfigurations", sessionHook);
+            try {
+                XposedBridge.hookAllMethods(implCls, "updateOutputConfiguration", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        for (int i = 0; i < param.args.length; i++) {
+                            if (param.args[i] instanceof OutputConfiguration) {
+                                try {
+                                    param.args[i] = rewireOutputConfiguration(
+                                            (OutputConfiguration) param.args[i]);
+                                } catch (Throwable t) {
+                                    log("updateOutputConfiguration rewire failed: " + t);
+                                }
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                log("updateOutputConfiguration hook failed: " + t);
+            }
             log("session hooks installed");
         } catch (Throwable t) {
             log("session hook failed: " + t);
         }
     }
 
-    private void processSessionArg(Object arg) {
-        try {
-            if (arg instanceof SessionConfiguration) {
-                List<OutputConfiguration> outputs =
-                        ((SessionConfiguration) arg).getOutputConfigurations();
-                for (OutputConfiguration oc : outputs) {
-                    processOutputConfiguration(oc);
-                }
-            }
-        } catch (Throwable t) {
-            log("processSessionArg failed: " + t);
+    // ------------------------------------------------------------------
+    // Weak-map helpers
+    // ------------------------------------------------------------------
+
+    private static <K, V> void putWeak(Map<K, WeakReference<V>> map, K key, V value) {
+        if (key != null && value != null) map.put(key, new WeakReference<>(value));
+    }
+
+    private static <K, V> V getWeak(Map<K, WeakReference<V>> map, K key) {
+        if (key == null) return null;
+        WeakReference<V> ref = map.get(key);
+        V value = ref != null ? ref.get() : null;
+        if (ref != null && value == null) map.remove(key);
+        return value;
+    }
+
+    private void markPassthroughSurface(Surface s) {
+        if (s == null) return;
+        synchronized (mapLock) {
+            passthrough.add(s);
         }
     }
 
+    private void markPassthrough(List<Surface> surfaces) {
+        synchronized (mapLock) {
+            for (Surface s : surfaces) {
+                if (s != null) passthrough.add(s);
+            }
+        }
+    }
+
+    private void recordSurfaceTextureSize(SurfaceTexture tex, int w, int h) {
+        synchronized (mapLock) {
+            surfaceTextureSizes.put(tex, new int[]{w, h});
+            Surface s = getWeak(textureToSurface, tex);
+            if (s != null) surfaceSizes.put(s, new int[]{w, h});
+        }
+    }
+
+    private static int[] readDefaultTextureSize(SurfaceTexture tex) {
+        try {
+            Field wf = sStDefaultWidth;
+            Field hf = sStDefaultHeight;
+            if (wf == null || hf == null) {
+                wf = SurfaceTexture.class.getDeclaredField("mDefaultWidth");
+                hf = SurfaceTexture.class.getDeclaredField("mDefaultHeight");
+                wf.setAccessible(true);
+                hf.setAccessible(true);
+                sStDefaultWidth = wf;
+                sStDefaultHeight = hf;
+            }
+            int w = wf.getInt(tex);
+            int h = hf.getInt(tex);
+            if (w > 0 && h > 0) return new int[]{w, h};
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------
+    // Session / OutputConfiguration rewriting
+    // ------------------------------------------------------------------
+
     /**
-     * Returns a new list with every Surface replaced by its proxy. The
-     * caller's list is left untouched: apps cache the surface list and
-     * replay it when switching cameras or retrying a failed session, and a
-     * mutated list would hand our own proxies back on the next call.
+     * Returns a new list with every Surface replaced by its proxy and every
+     * OutputConfiguration replaced by a copy with proxied surfaces. The
+     * caller's list and OutputConfiguration objects are never mutated.
      */
     private List<Object> rewireList(List<?> src) {
-        List<Object> copy = new java.util.ArrayList<>(src.size());
+        List<Object> copy = new ArrayList<>(src.size());
         for (Object e : src) {
             if (e instanceof Surface) {
-                copy.add(proxyFor((Surface) e));
+                copy.add(proxyFor((Surface) e, 0, 0));
+            } else if (e instanceof OutputConfiguration) {
+                copy.add(rewireOutputConfiguration((OutputConfiguration) e));
             } else {
-                if (e instanceof OutputConfiguration) {
-                    processOutputConfiguration((OutputConfiguration) e);
-                }
                 copy.add(e);
             }
         }
         return copy;
     }
 
-    private void processOutputConfiguration(OutputConfiguration oc) {
+    private OutputConfiguration rewireOutputConfiguration(OutputConfiguration oc) {
+        if (oc == null) return null;
         try {
-            List<Surface> surfaces = ocSurfaces(oc);
-            if (surfaces.isEmpty()) return;
-            int format = queryFormat(oc);
-            boolean passthroughFormat =
-                    format == ImageFormat.JPEG || format == ImageFormat.YUV_420_888;
-            for (int i = 0; i < surfaces.size(); i++) {
-                Surface orig = surfaces.get(i);
-                if (orig == null) continue;
-                if (passthroughFormat) {
-                    passthrough.add(orig);
-                    surfaces.set(i, orig);
-                } else {
-                    surfaces.set(i, proxyFor(orig, ocWidth(oc), ocHeight(oc)));
+            List<Surface> srcSurfaces = getOutputSurfaces(oc);
+            if (srcSurfaces.isEmpty()) return oc;
+            if (isHdrOutputConfiguration(oc)) {
+                if (!anyAlreadyProxied(srcSurfaces)) {
+                    markPassthrough(srcSurfaces);
+                    log("HDR/dynamic-range output config passthrough");
+                    return oc;
                 }
+                log("HDR/dynamic-range output config already proxied; preserving fields");
             }
-            if (passthroughFormat) log("passthrough stream format=" + format);
+            int format = queryFormat(oc);
+            if (!isProxySafeFormat(format)) {
+                if (!anyAlreadyProxied(srcSurfaces)) {
+                    markPassthrough(srcSurfaces);
+                    log("passthrough output format=" + format);
+                    return oc;
+                }
+                log("non-proxy output format=" + format + " already proxied; keeping consistency");
+            }
+            int w = ocWidth(oc);
+            int h = ocHeight(oc);
+            List<Surface> newSurfaces = new ArrayList<>(srcSurfaces.size());
+            boolean changed = false;
+            for (Surface orig : srcSurfaces) {
+                if (orig == null) {
+                    newSurfaces.add(null);
+                    continue;
+                }
+                Surface ns = proxyFor(orig, w, h);
+                newSurfaces.add(ns);
+                if (ns != orig) changed = true;
+            }
+            if (!changed) return oc;
+            OutputConfiguration copy = copyOutputConfiguration(oc, newSurfaces);
+            if (copy != null) return copy;
+            log("OutputConfiguration copy unavailable; mutating in place as fallback");
+            if (replaceOutputSurfacesInPlace(oc, srcSurfaces, newSurfaces)) return oc;
+            return oc;
         } catch (Throwable t) {
-            log("processOutputConfiguration failed: " + t);
+            log("rewireOutputConfiguration failed: " + t);
+            return oc;
         }
     }
 
-    /**
-     * Android 14 OutputConfiguration stores surfaces in an ArrayList field
-     * named "mSurfaces" (there is no single "mSurface" field anymore).
-     * Mutating that list in place is how the session gets proxy surfaces.
-     */
-    private List<Surface> ocSurfaces(OutputConfiguration oc) throws Exception {
+    private SessionConfiguration rewireSession(SessionConfiguration src) {
+        if (src == null) return null;
         try {
-            Field f = oc.getClass().getDeclaredField("mSurfaces");
+            List<OutputConfiguration> srcOutputs = src.getOutputConfigurations();
+            Object colorSpace = null;
+            try {
+                Method m = src.getClass().getMethod("getColorSpace");
+                colorSpace = m.invoke(src);
+            } catch (Throwable ignored) {
+            }
+            if (colorSpace != null && isHdrColorSpace(colorSpace)
+                    && !anyOutputsProxied(srcOutputs)) {
+                markOutputsPassthrough(srcOutputs);
+                log("HDR session color space (" + colorSpace + ") passthrough");
+                return src;
+            }
+            List<OutputConfiguration> dstOutputs = new ArrayList<>(srcOutputs.size());
+            boolean changed = false;
+            for (OutputConfiguration oc : srcOutputs) {
+                OutputConfiguration nc = rewireOutputConfiguration(oc);
+                dstOutputs.add(nc);
+                if (nc != oc) changed = true;
+            }
+            if (!changed) return src;
+            SessionConfiguration dst = new SessionConfiguration(
+                    src.getSessionType(), dstOutputs, src.getExecutor(), src.getStateCallback());
+            try {
+                InputConfiguration input = src.getInputConfiguration();
+                if (input != null) dst.setInputConfiguration(input);
+            } catch (Throwable t) {
+                log("session input config copy failed: " + t);
+            }
+            try {
+                CaptureRequest params = src.getSessionParameters();
+                if (params != null) dst.setSessionParameters(params);
+            } catch (Throwable t) {
+                log("session parameters copy failed: " + t);
+            }
+            copySessionColorSpace(src, dst);
+            return dst;
+        } catch (Throwable t) {
+            log("rewireSession failed: " + t);
+            return src;
+        }
+    }
+
+    private void markOutputsPassthrough(List<OutputConfiguration> outputs) {
+        for (OutputConfiguration oc : outputs) {
+            try {
+                markPassthrough(getOutputSurfaces(oc));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private boolean anyOutputsProxied(List<OutputConfiguration> outputs) {
+        for (OutputConfiguration oc : outputs) {
+            try {
+                if (anyAlreadyProxied(getOutputSurfaces(oc))) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reads an OutputConfiguration's surfaces through the private field
+     * first (API 28+), then the public getter, so older releases missing
+     * getSurfaces() do not break session rewriting.
+     */
+    @SuppressWarnings("unchecked")
+    private List<Surface> getOutputSurfaces(OutputConfiguration oc) {
+        try {
+            Field f = OutputConfiguration.class.getDeclaredField("mSurfaces");
+            f.setAccessible(true);
+            Object v = f.get(oc);
+            if (v instanceof List) {
+                return new ArrayList<>((List<Surface>) v);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method m = OutputConfiguration.class.getMethod("getSurfaces");
+            Object v = m.invoke(oc);
+            if (v instanceof List) {
+                return new ArrayList<>((List<Surface>) v);
+            }
+        } catch (Throwable ignored) {
+        }
+        List<Surface> out = new ArrayList<>();
+        try {
+            Surface s = oc.getSurface();
+            if (s != null) out.add(s);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private boolean anyAlreadyProxied(List<Surface> surfaces) {
+        synchronized (mapLock) {
+            for (Surface s : surfaces) {
+                if (s != null && (proxyToOrig.containsKey(s) || origToProxy.containsKey(s))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isHdrOutputConfiguration(OutputConfiguration oc) {
+        long profile = 0L;
+        try {
+            Method m = oc.getClass().getMethod("getDynamicRangeProfile");
+            Object v = m.invoke(oc);
+            if (v instanceof Long) profile = (Long) v;
+        } catch (Throwable ignored) {
+            try {
+                Field f = OutputConfiguration.class.getDeclaredField("mDynamicRangeProfile");
+                f.setAccessible(true);
+                Object v = f.get(oc);
+                if (v instanceof Number) profile = ((Number) v).longValue();
+            } catch (Throwable ignored2) {
+            }
+        }
+        // DynamicRangeProfiles.STANDARD == 1L; 0 is unknown/older API.
+        if (profile != 0L && profile != 1L) return true;
+        try {
+            Field f = OutputConfiguration.class.getDeclaredField("mColorSpace");
+            f.setAccessible(true);
+            int cs = f.getInt(oc);
+            if (cs >= 0 && isHdrColorSpaceOrdinal(cs)) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * Classifies a ColorSpace.Named ordinal as HDR. Standard SDR spaces
+     * (sRGB, BT709, Display P3, ...) stay proxyable; if the enum cannot be
+     * inspected, stay conservative and pass the stream through.
+     */
+    private static boolean isHdrColorSpaceOrdinal(int ordinal) {
+        try {
+            Class<?> namedCls = Class.forName("android.graphics.ColorSpace$Named");
+            Object[] values = namedCls.getEnumConstants();
+            if (values != null && ordinal >= 0 && ordinal < values.length) {
+                String name = String.valueOf(values[ordinal])
+                        .toUpperCase(java.util.Locale.ROOT);
+                return name.contains("HDR")
+                        || name.contains("2020_HLG")
+                        || name.contains("2020_PQ");
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    private static boolean isHdrColorSpace(Object colorSpace) {
+        if (colorSpace == null) return false;
+        try {
+            Method m = colorSpace.getClass().getMethod("getName");
+            Object nameObj = m.invoke(colorSpace);
+            String name = String.valueOf(nameObj).toUpperCase(java.util.Locale.ROOT);
+            if (name.contains("2020_HLG") || name.contains("2020_PQ") || name.contains("HDR")) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        String s = String.valueOf(colorSpace).toUpperCase(java.util.Locale.ROOT);
+        return s.contains("2020_HLG") || s.contains("2020_PQ");
+    }
+
+    private void copySessionColorSpace(SessionConfiguration src, SessionConfiguration dst) {
+        try {
+            Field f = SessionConfiguration.class.getDeclaredField("mColorSpace");
+            f.setAccessible(true);
+            int idx = f.getInt(src);
+            f.setInt(dst, idx);
+            if (idx >= 0) {
+                try {
+                    Class<?> namedCls = Class.forName("android.graphics.ColorSpace$Named");
+                    Object[] values = namedCls.getEnumConstants();
+                    if (values != null && idx < values.length) {
+                        Method m = dst.getClass().getMethod("setColorSpace", namedCls);
+                        m.invoke(dst, values[idx]);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private OutputConfiguration copyOutputConfiguration(OutputConfiguration src,
+                                                        List<Surface> newSurfaces) {
+        if (newSurfaces == null || newSurfaces.isEmpty()) return src;
+        // Preferred: hidden public copy constructor (copies all fields incl.
+        // HDR/dynamic range/color space/rotation/group). It shares mSurfaces
+        // with src, so replace that list with our own copy.
+        try {
+            Constructor<OutputConfiguration> ctor =
+                    OutputConfiguration.class.getDeclaredConstructor(OutputConfiguration.class);
+            ctor.setAccessible(true);
+            OutputConfiguration copy = ctor.newInstance(src);
+            Field sf = OutputConfiguration.class.getDeclaredField("mSurfaces");
+            sf.setAccessible(true);
+            sf.set(copy, new ArrayList<>(newSurfaces));
+            try {
+                Field pf = OutputConfiguration.class.getDeclaredField("mSensorPixelModesUsed");
+                pf.setAccessible(true);
+                Object modes = pf.get(src);
+                if (modes instanceof List) {
+                    pf.set(copy, new ArrayList<>((List<?>) modes));
+                }
+            } catch (Throwable ignored) {
+            }
+            return copy;
+        } catch (Throwable copyErr) {
+            // Public-API / reflection-field fallback below.
+        }
+        try {
+            int groupId = src.getSurfaceGroupId();
+            Surface first = newSurfaces.get(0);
+            OutputConfiguration dst = new OutputConfiguration(groupId, first);
+            boolean surfacesSet = false;
+            for (Field f : OutputConfiguration.class.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                String name = f.getName();
+                try {
+                    if ("mSurfaces".equals(name)) {
+                        f.setAccessible(true);
+                        f.set(dst, new ArrayList<>(newSurfaces));
+                        surfacesSet = true;
+                    } else if ("mSurface".equals(name)) {
+                        // Android 9 single-surface field: keep our replacement.
+                        f.setAccessible(true);
+                        f.set(dst, first);
+                    } else if ("mSensorPixelModesUsed".equals(name)) {
+                        f.setAccessible(true);
+                        Object modes = f.get(src);
+                        if (modes instanceof List) {
+                            f.set(dst, new ArrayList<>((List<?>) modes));
+                        }
+                    } else {
+                        f.setAccessible(true);
+                        Object value = f.get(src);
+                        f.set(dst, value);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!surfacesSet) {
+                try {
+                    if (src.getMaxSharedSurfaceCount() > 1) dst.enableSurfaceSharing();
+                } catch (Throwable ignored) {
+                }
+                for (int i = 1; i < newSurfaces.size(); i++) {
+                    try {
+                        dst.addSurface(newSurfaces.get(i));
+                    } catch (Throwable t) {
+                        log("addSurface copy fallback failed: " + t);
+                        break;
+                    }
+                }
+            }
+            copyOptionalMethod(src, dst, "getDynamicRangeProfile", "setDynamicRangeProfile");
+            copyOptionalMethod(src, dst, "getStreamUseCase", "setStreamUseCase");
+            copyOptionalMethod(src, dst, "getTimestampBase", "setTimestampBase");
+            copyOptionalMethod(src, dst, "getMirrorMode", "setMirrorMode");
+            copyOptionalMethod(src, dst, "isReadoutTimestampEnabled", "setReadoutTimestampEnabled");
+            return dst;
+        } catch (Throwable t) {
+            if (!ocCopyFailLogged) {
+                ocCopyFailLogged = true;
+                log("OutputConfiguration copy failed: " + t);
+            }
+            return null;
+        }
+    }
+
+    private static void copyOptionalMethod(Object src, Object dst, String getter, String setter) {
+        try {
+            Method gm = src.getClass().getMethod(getter);
+            Object value = gm.invoke(src);
+            if (value == null) return;
+            for (Method m : dst.getClass().getMethods()) {
+                if (!m.getName().equals(setter) || m.getParameterCount() != 1) continue;
+                Class<?> pt = m.getParameterTypes()[0];
+                if ((pt == int.class && value instanceof Integer)
+                        || (pt == long.class && value instanceof Long)
+                        || (pt == boolean.class && value instanceof Boolean)
+                        || pt.isInstance(value)) {
+                    m.invoke(dst, value);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean replaceOutputSurfacesInPlace(OutputConfiguration oc,
+                                                 List<Surface> oldSurfaces,
+                                                 List<Surface> newSurfaces) {
+        try {
+            Field f = OutputConfiguration.class.getDeclaredField("mSurfaces");
             f.setAccessible(true);
             Object v = f.get(oc);
             if (v instanceof List) {
                 @SuppressWarnings("unchecked")
-                List<Surface> l = (List<Surface>) v;
-                return l;
+                List<Surface> list = (List<Surface>) v;
+                list.clear();
+                list.addAll(newSurfaces);
+                return true;
             }
-        } catch (NoSuchFieldException ignored) {
+        } catch (Throwable ignored) {
         }
-        List<Surface> l = new java.util.ArrayList<>();
-        Surface s = oc.getSurface();
-        if (s != null) l.add(s);
-        return l;
-    }
-
-    private int querySurfaceFormat(Surface surface) {
-        Integer cached = surfaceFormatCache.get(surface);
-        if (cached != null) return cached;
-        int format = -1;
         try {
-            Class<?> su = XposedHelpers.findClass(
-                    "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
-            Object v = XposedHelpers.callStaticMethod(su, "getSurfaceFormat", surface);
-            if (v instanceof Integer) format = (Integer) v;
+            for (int i = 0; i < oldSurfaces.size(); i++) {
+                Surface oldS = oldSurfaces.get(i);
+                Surface newS = newSurfaces.get(i);
+                if (oldS == newS) continue;
+                try {
+                    oc.removeSurface(oldS);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    oc.addSurface(newS);
+                } catch (Throwable t) {
+                    log("OutputConfiguration in-place addSurface failed: " + t);
+                }
+            }
+            return true;
         } catch (Throwable t) {
-            logSurfaceUtilsFail(t);
+            log("OutputConfiguration in-place fallback failed: " + t);
+            return false;
         }
-        surfaceFormatCache.put(surface, format);
-        return format;
     }
 
-    private boolean queryIsSurfaceForPreview(Surface surface) {
-        Boolean cached = previewCache.get(surface);
-        if (cached != null) return cached;
-        boolean result = false;
-        try {
-            Class<?> su = XposedHelpers.findClass(
-                    "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
-            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForPreview", surface);
-            if (v instanceof Boolean) result = (Boolean) v;
-        } catch (Throwable t) {
-            logSurfaceUtilsFail(t);
-        }
-        previewCache.put(surface, result);
-        return result;
-    }
-
-    private boolean queryIsHwVideoEncoder(Surface surface) {
-        Boolean cached = encoderCache.get(surface);
-        if (cached != null) return cached;
-        boolean result = false;
-        try {
-            Class<?> su = XposedHelpers.findClass(
-                    "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
-            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForHwVideoEncoder", surface);
-            if (v instanceof Boolean) result = (Boolean) v;
-        } catch (Throwable t) {
-            logSurfaceUtilsFail(t);
-        }
-        encoderCache.put(surface, result);
-        return result;
-    }
-
-    private void logSurfaceUtilsFail(Throwable t) {
-        if (!surfaceUtilsFailLogged) {
-            surfaceUtilsFailLogged = true;
-            log("SurfaceUtils query failed: " + t);
-        }
-    }
+    // ------------------------------------------------------------------
+    // Surface classification / sizing
+    // ------------------------------------------------------------------
 
     private int ocWidth(OutputConfiguration oc) {
         try {
-            Field f = oc.getClass().getDeclaredField("mConfiguredSize");
+            Field f = OutputConfiguration.class.getDeclaredField("mConfiguredSize");
             f.setAccessible(true);
             Object v = f.get(oc);
             if (v instanceof android.util.Size) return ((android.util.Size) v).getWidth();
@@ -538,7 +976,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private int ocHeight(OutputConfiguration oc) {
         try {
-            Field f = oc.getClass().getDeclaredField("mConfiguredSize");
+            Field f = OutputConfiguration.class.getDeclaredField("mConfiguredSize");
             f.setAccessible(true);
             Object v = f.get(oc);
             if (v instanceof android.util.Size) return ((android.util.Size) v).getHeight();
@@ -549,7 +987,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private int queryFormat(OutputConfiguration oc) {
         try {
-            Field f = oc.getClass().getDeclaredField("mConfiguredFormat");
+            Field f = OutputConfiguration.class.getDeclaredField("mConfiguredFormat");
             f.setAccessible(true);
             Object v = f.get(oc);
             if (v instanceof Integer && (Integer) v != 0) return (Integer) v;
@@ -566,74 +1004,209 @@ public class MainHook implements IXposedHookLoadPackage {
         return -1;
     }
 
+    private static boolean isProxySafeFormat(int format) {
+        if (format <= 0) return true; // unknown: per-surface classification decides
+        return format == ImageFormat.PRIVATE
+                || format == PixelFormat.RGBA_8888
+                || format == PixelFormat.RGBX_8888
+                || format == PixelFormat.RGB_565
+                || format == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface;
+    }
+
+    private ClassLoader classLoader() {
+        ClassLoader cl = appClassLoader;
+        return cl != null ? cl : MainHook.class.getClassLoader();
+    }
+
+    private int querySurfaceFormat(Surface surface) {
+        synchronized (mapLock) {
+            Integer cached = surfaceFormatCache.get(surface);
+            if (cached != null) return cached;
+        }
+        int format = -1;
+        try {
+            Class<?> su = XposedHelpers.findClass(
+                    "android.hardware.camera2.utils.SurfaceUtils", classLoader());
+            Object v = XposedHelpers.callStaticMethod(su, "getSurfaceFormat", surface);
+            if (v instanceof Integer) format = (Integer) v;
+        } catch (Throwable t) {
+            logSurfaceUtilsFail(t);
+        }
+        synchronized (mapLock) {
+            surfaceFormatCache.put(surface, format);
+        }
+        return format;
+    }
+
+    private boolean queryIsSurfaceForPreview(Surface surface) {
+        synchronized (mapLock) {
+            Boolean cached = previewCache.get(surface);
+            if (cached != null) return cached;
+        }
+        boolean result = false;
+        try {
+            Class<?> su = XposedHelpers.findClass(
+                    "android.hardware.camera2.utils.SurfaceUtils", classLoader());
+            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForPreview", surface);
+            if (v instanceof Boolean) result = (Boolean) v;
+        } catch (Throwable t) {
+            logSurfaceUtilsFail(t);
+        }
+        synchronized (mapLock) {
+            previewCache.put(surface, result);
+        }
+        return result;
+    }
+
+    private boolean queryIsHwVideoEncoder(Surface surface) {
+        synchronized (mapLock) {
+            Boolean cached = encoderCache.get(surface);
+            if (cached != null) return cached;
+        }
+        boolean result = false;
+        try {
+            Class<?> su = XposedHelpers.findClass(
+                    "android.hardware.camera2.utils.SurfaceUtils", classLoader());
+            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForHwVideoEncoder", surface);
+            if (v instanceof Boolean) result = (Boolean) v;
+        } catch (Throwable t) {
+            logSurfaceUtilsFail(t);
+        }
+        synchronized (mapLock) {
+            encoderCache.put(surface, result);
+        }
+        return result;
+    }
+
+    private void logSurfaceUtilsFail(Throwable t) {
+        if (!surfaceUtilsFailLogged) {
+            surfaceUtilsFailLogged = true;
+            log("SurfaceUtils query failed: " + t);
+        }
+    }
+
     private boolean isSurfaceTextureBacked(Surface surface) {
-        synchronized (textureToSurface) {
-            return textureToSurface.containsValue(surface);
+        synchronized (mapLock) {
+            return getWeak(surfaceTextureOf, surface) != null;
         }
     }
 
-    private Surface proxyFor(Surface original) {
-        return proxyFor(original, 0, 0);
+    // ------------------------------------------------------------------
+    // MediaFormat helpers
+    // ------------------------------------------------------------------
+
+    private static int getFormatInt(MediaFormat format, String key, int def) {
+        if (format == null) return def;
+        try {
+            if (format.containsKey(key)) return format.getInteger(key);
+        } catch (Throwable ignored) {
+        }
+        return def;
     }
 
-    private void applySize(GlProxyRenderer.Proxy proxy, Surface original, int widthHint, int heightHint) {
-        // Size priority depends on stream type:
-        // - Preview streams: the OutputConfiguration size IS the stream
-        //   buffer size the HAL will deliver (may be portrait while the
-        //   SurfaceTexture registry holds the landscape sensor size).
-        // - Other streams: ask the producer (registry, then SurfaceUtils).
-        int w = 0;
-        int h = 0;
-        int[] sz = surfaceSizes.get(original);
-        boolean preview = queryIsSurfaceForPreview(original);
-        if (preview && widthHint > 0 && heightHint > 0) {
-            w = widthHint;
-            h = heightHint;
-        } else if (sz != null) {
-            w = sz[0];
-            h = sz[1];
-        }
-        if (w <= 0 || h <= 0) {
-            try {
-                Class<?> su = XposedHelpers.findClass(
-                        "android.hardware.camera2.utils.SurfaceUtils", MainHook.class.getClassLoader());
-                Object szObj = XposedHelpers.callStaticMethod(su, "getSurfaceSize", original);
-                if (szObj instanceof android.util.Size) {
-                    w = ((android.util.Size) szObj).getWidth();
-                    h = ((android.util.Size) szObj).getHeight();
+    private static boolean isHdrOr10BitFormat(MediaFormat format) {
+        if (format == null) return false;
+        try {
+            if (format.containsKey("bit-depth")
+                    && getFormatInt(format, "bit-depth", 8) > 8) return true;
+            if (format.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
+                    || format.containsKey(MediaFormat.KEY_HDR10_PLUS_INFO)) return true;
+            int standard = getFormatInt(format, MediaFormat.KEY_COLOR_STANDARD, -1);
+            int transfer = getFormatInt(format, MediaFormat.KEY_COLOR_TRANSFER, -1);
+            if (standard == MediaFormat.COLOR_STANDARD_BT2020) return true;
+            if (transfer == MediaFormat.COLOR_TRANSFER_ST2084
+                    || transfer == MediaFormat.COLOR_TRANSFER_HLG) return true;
+            int profile = getFormatInt(format, MediaFormat.KEY_PROFILE, -1);
+            if (profile >= 0) {
+                if (profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                        || profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                        || profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+                        || profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2
+                        || profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR
+                        || profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus
+                        || profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10
+                        || profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10
+                        || profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus) {
+                    return true;
                 }
-            } catch (Throwable t) {
-                logSurfaceUtilsFail(t);
             }
+        } catch (Throwable ignored) {
         }
-        if (w <= 0 || h <= 0) {
-            w = widthHint;
-            h = heightHint;
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // Proxy lifecycle
+    // ------------------------------------------------------------------
+
+    private Surface lookupProxyForRemove(Surface original) {
+        if (original == null) return null;
+        synchronized (mapLock) {
+            if (proxyToOrig.containsKey(original)) return original;
+            Surface existing = origToProxy.get(original);
+            return existing != null ? existing : original;
         }
-        // addTarget fires for every CaptureRequest; only touch the proxy
-        // SurfaceTexture when the resolved stream size actually changed.
-        if (w <= 0 || h <= 0 || (w == proxy.appliedW && h == proxy.appliedH)) return;
-        log("applySize " + w + "x" + h + " hint=" + widthHint + "x" + heightHint
-                + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none")
-                + " preview=" + preview);
-        if (proxy.surfaceTexture != null) {
-            try {
-                proxy.surfaceTexture.setDefaultBufferSize(w, h);
-                proxy.appliedW = w;
-                proxy.appliedH = h;
-            } catch (Throwable t) {
-                log("setDefaultBufferSize failed: " + t);
+    }
+
+    private void applySize(GlProxyRenderer.Proxy proxy, Surface original,
+                           int widthHint, int heightHint) {
+        if (proxy == null || original == null || proxy.released) return;
+        synchronized (proxy) {
+            if (proxy.released) return;
+            int[] sz;
+            synchronized (mapLock) {
+                sz = surfaceSizes.get(original);
+            }
+            boolean preview = queryIsSurfaceForPreview(original);
+            boolean camera1 = Boolean.TRUE.equals(camera1PreviewHint.get());
+            int w = 0;
+            int h = 0;
+            if ((preview || camera1) && widthHint > 0 && heightHint > 0) {
+                w = widthHint;
+                h = heightHint;
+            } else if (sz != null) {
+                w = sz[0];
+                h = sz[1];
+            }
+            if (w <= 0 || h <= 0) {
+                try {
+                    Class<?> su = XposedHelpers.findClass(
+                            "android.hardware.camera2.utils.SurfaceUtils", classLoader());
+                    Object szObj = XposedHelpers.callStaticMethod(su, "getSurfaceSize", original);
+                    if (szObj instanceof android.util.Size) {
+                        w = ((android.util.Size) szObj).getWidth();
+                        h = ((android.util.Size) szObj).getHeight();
+                    }
+                } catch (Throwable t) {
+                    logSurfaceUtilsFail(t);
+                }
+            }
+            if (w <= 0 || h <= 0) {
+                w = widthHint;
+                h = heightHint;
+            }
+            if (w <= 0 || h <= 0 || (w == proxy.appliedW && h == proxy.appliedH)) return;
+            log("applySize " + w + "x" + h + " hint=" + widthHint + "x" + heightHint
+                    + " registry=" + (sz != null ? sz[0] + "x" + sz[1] : "none")
+                    + " preview=" + preview);
+            SurfaceTexture pst = proxy.surfaceTexture;
+            if (pst != null) {
+                try {
+                    pst.setDefaultBufferSize(w, h);
+                    proxy.appliedW = w;
+                    proxy.appliedH = h;
+                } catch (Throwable t) {
+                    log("setDefaultBufferSize failed: " + t);
+                }
             }
         }
     }
 
     /**
      * Reads the module's enabled switch and strength. The module UI stores
-     * them in a world-readable preference (LSPosed new XSharedPreferences:
-     * the module declares the xposedsharedprefs meta-data). Any failure
-     * falls back to enabled/100% so a missing or old UI never silently
-     * disables stabilization. Side effect: caches the strength for the
-     * proxy being created.
+     * them in a preference readable through LSPosed's XSharedPreferences. Any
+     * failure falls back to enabled/100% so a missing or old UI never
+     * silently disables stabilization. Caller holds creationLock.
      */
     private boolean moduleEnabled() {
         pendingStrength = 1f;
@@ -659,164 +1232,266 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private Surface proxyFor(Surface original, int widthHint, int heightHint) {
         if (original == null || !original.isValid()) return original;
-        // Idempotence: lists are copied and OutputConfigurations are reused
-        // by apps across sessions (camera switch, retry), so this can be
-        // handed one of our own proxies. Return it as is; wrapping a second
-        // proxy around it would turn the session into a nested chain.
-        if (proxyToOrig.containsKey(original)) return original;
-        // A surface that was already swapped keeps its proxy for the whole
-        // session, even after the module is switched off, so addTarget and
-        // removeTarget stay consistent.
-        synchronized (origToProxy) {
+
+        // Fast path: already a proxy, or this original already has one.
+        GlProxyRenderer.Proxy existingProxy = null;
+        Surface existingSurface = null;
+        synchronized (mapLock) {
+            if (proxyToOrig.containsKey(original)) return original;
             Surface existing = origToProxy.get(original);
             if (existing != null) {
-                GlProxyRenderer.Proxy existingProxy = origProxyObj.get(original);
-                if (existingProxy != null) applySize(existingProxy, original, widthHint, heightHint);
-                return existing;
+                existingProxy = getWeak(origProxyObj, original);
+                if (existingProxy != null && existingProxy.released) {
+                    // The GL thread is tearing this proxy down. Forget the
+                    // stale mapping now so the new session gets a fresh one.
+                    origProxyObj.remove(original);
+                    origToProxy.remove(original);
+                    if (proxyToOrig.get(existing) == original) {
+                        proxyToOrig.remove(existing);
+                    }
+                    existingProxy = null;
+                } else if (existingProxy == null) {
+                    return existing;
+                } else {
+                    existingSurface = existing;
+                }
+            } else if (passthrough.contains(original)) {
+                return original;
             }
         }
-        if (!moduleEnabled()) {
-            if (!disabledLogged) {
-                disabledLogged = true;
-                log("disabled in module settings, passing new surfaces through");
+        if (existingProxy != null) {
+            applySize(existingProxy, original, widthHint, heightHint);
+            if (!existingProxy.released) {
+                Surface s = existingProxy.surface;
+                return s != null ? s : existingSurface;
             }
-            return original;
+            // Became released during applySize: fall through to creationLock,
+            // which drops the stale mapping and builds a fresh proxy.
         }
-        synchronized (passthrough) {
-            if (passthrough.contains(original)) return original;
-        }
-        int surfaceFormat = querySurfaceFormat(original);
-        if (surfaceFormat == ImageFormat.JPEG || surfaceFormat == ImageFormat.YUV_420_888
-                || surfaceFormat == 842094169 || surfaceFormat == 37 || surfaceFormat == 38) {
-            passthrough.add(original);
-            log("passthrough stream surfaceFormat=" + surfaceFormat);
-            return original;
-        }
-        boolean encoder = queryIsHwVideoEncoder(original);
-        boolean preview = queryIsSurfaceForPreview(original);
-        log("stream classify preview=" + preview
-                + " encoder=" + encoder
-                + " stBacked=" + isSurfaceTextureBacked(original)
-                + " surfaceFormat=" + surfaceFormat);
-        if (renderer == null) {
-            renderer = new GlProxyRenderer();
-            renderer.setReleaseListener(this::onProxyReleased);
-        }
-        renderer.setStrength(pendingStrength);
-        // A new Surface wrapping a SurfaceTexture this app already proxied
-        // (WhatsApp hot camera flip re-wraps its preview ST): the old
-        // proxy's EGL window surface is still connected to that
-        // BufferQueue as EGL (api 1), so attaching a second one fails with
-        // 0x3003 EGL_BAD_ALLOC ("already connected (cur=1 req=1)"). Tear
-        // the stale proxy down first; destroying its EGLSurface disconnects
-        // the queue so the new proxy can attach.
-        SurfaceTexture st = surfaceTextureOf.get(original);
-        if (st != null) {
-            List<GlProxyRenderer.Proxy> stale = new ArrayList<>();
-            synchronized (origToProxy) {
-                for (Map.Entry<Surface, Surface> e : origToProxy.entrySet()) {
-                    Surface oldOrig = e.getKey();
-                    if (oldOrig == original) continue;
-                    GlProxyRenderer.Proxy op = origProxyObj.get(oldOrig);
-                    if (op != null && surfaceTextureOf.get(oldOrig) == st) stale.add(op);
+
+        // Serialize creation so concurrent addTarget/session hooks cannot
+        // create two proxies for the same Surface.
+        synchronized (creationLock) {
+            synchronized (mapLock) {
+                if (proxyToOrig.containsKey(original)) return original;
+                Surface existing = origToProxy.get(original);
+                if (existing != null) {
+                    existingProxy = getWeak(origProxyObj, original);
+                    if (existingProxy != null && existingProxy.released) {
+                        origProxyObj.remove(original);
+                        origToProxy.remove(original);
+                        if (proxyToOrig.get(existing) == original) {
+                            proxyToOrig.remove(existing);
+                        }
+                        existingProxy = null;
+                    } else if (existingProxy == null) {
+                        return existing;
+                    } else {
+                        existingSurface = existing;
+                    }
+                } else {
+                    existingProxy = null;
+                    if (passthrough.contains(original)) return original;
                 }
             }
-            for (GlProxyRenderer.Proxy op : stale) {
-                log("releasing stale proxy for reused SurfaceTexture " + st
-                        + " target=" + op.target);
-                renderer.releaseProxySync(op);
+            if (existingProxy != null) {
+                applySize(existingProxy, original, widthHint, heightHint);
+                if (!existingProxy.released) {
+                    Surface s = existingProxy.surface;
+                    return s != null ? s : existingSurface;
+                }
+                synchronized (mapLock) {
+                    origProxyObj.remove(original);
+                    origToProxy.remove(original);
+                    Surface oldS = existingProxy.surface;
+                    if (oldS != null && proxyToOrig.get(oldS) == original) {
+                        proxyToOrig.remove(oldS);
+                    }
+                }
             }
+
+            if (!moduleEnabled()) {
+                if (!disabledLogged) {
+                    disabledLogged = true;
+                    log("disabled in module settings, passing new surfaces through");
+                }
+                return original;
+            }
+
+            int surfaceFormat = querySurfaceFormat(original);
+            boolean preview = queryIsSurfaceForPreview(original);
+            boolean encoder = queryIsHwVideoEncoder(original);
+            boolean stBacked = isSurfaceTextureBacked(original);
+            boolean camera1Hint = Boolean.TRUE.equals(camera1PreviewHint.get());
+            boolean formatSafe = surfaceFormat == ImageFormat.PRIVATE
+                    || surfaceFormat == PixelFormat.RGBA_8888
+                    || surfaceFormat == PixelFormat.RGBX_8888
+                    || surfaceFormat == PixelFormat.RGB_565
+                    || surfaceFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    || (surfaceFormat <= 0
+                    && (preview || encoder || stBacked || camera1Hint));
+            if (!formatSafe) {
+                synchronized (mapLock) {
+                    passthrough.add(original);
+                }
+                log("passthrough stream surfaceFormat=" + surfaceFormat
+                        + " preview=" + preview + " encoder=" + encoder
+                        + " stBacked=" + stBacked);
+                return original;
+            }
+
+            if (renderer == null) {
+                renderer = new GlProxyRenderer();
+                renderer.setReleaseListener(this::onProxyReleased);
+            }
+            renderer.setStrength(pendingStrength);
+
+            // Reused SurfaceTexture (WhatsApp camera flip): the old proxy's
+            // EGL window surface is still connected to that BufferQueue, so
+            // queue its release before creating the new proxy. The GL handler
+            // is FIFO, so the release task runs before the create task.
+            SurfaceTexture st;
+            synchronized (mapLock) {
+                st = getWeak(surfaceTextureOf, original);
+            }
+            if (st != null) {
+                List<GlProxyRenderer.Proxy> stale = new ArrayList<>();
+                synchronized (mapLock) {
+                    for (Map.Entry<Surface, WeakReference<GlProxyRenderer.Proxy>> e
+                            : origProxyObj.entrySet()) {
+                        Surface oldOrig = e.getKey();
+                        if (oldOrig == null || oldOrig == original) continue;
+                        GlProxyRenderer.Proxy op = e.getValue() != null ? e.getValue().get() : null;
+                        if (op == null || op.released) continue;
+                        SurfaceTexture oldSt = getWeak(surfaceTextureOf, oldOrig);
+                        if (oldSt == st) stale.add(op);
+                    }
+                }
+                for (GlProxyRenderer.Proxy op : stale) {
+                    log("releasing stale proxy for reused SurfaceTexture " + st
+                            + " target=" + op.target);
+                    renderer.releaseProxyAsync(op);
+                }
+            }
+
+            // TikTok's preview consumer expects raw buffer orientation:
+            // flip-Y-only copy (no view rotation) for that app only. Encoder
+            // streams also use flip-Y-only so encoded frames keep sensor
+            // orientation. Display streams use the full transform matrix.
+            boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
+            boolean fullMatrix = !tikTok && !encoder;
+            boolean trackingCandidate = tikTok || preview || encoder || camera1Hint;
+            GlProxyRenderer.Proxy proxy = renderer.createProxy(
+                    original, fullMatrix, trackingCandidate);
+            if (proxy == null) {
+                log("could not create proxy, passing through");
+                return original;
+            }
+            applySize(proxy, original, widthHint, heightHint);
+            Surface psurface = proxy.surface;
+            if (psurface == null || proxy.released) {
+                log("proxy surface missing or released, passing through");
+                return original;
+            }
+            synchronized (mapLock) {
+                if (proxy.released || proxy.surface == null) {
+                    log("proxy released before registration, passing through");
+                    return original;
+                }
+                origToProxy.put(original, psurface);
+                proxyToOrig.put(psurface, original);
+                putWeak(origProxyObj, original, proxy);
+            }
+            log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix
+                    + " trackingCandidate=" + trackingCandidate
+                    + " target=" + original + " proxy=" + psurface);
+            return psurface;
         }
-        // TikTok's preview consumer expects raw buffer orientation:
-        // flip-Y-only copy (no view rotation) for that app only.
-        boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
-        // Encoder (recording) streams: buffer-to-buffer flip-Y only, so
-        // encoded frames keep sensor orientation. Display streams: full
-        // transform matrix. TikTok preview behaves like encoder streams.
-        boolean fullMatrix = !tikTok && !encoder;
-        // Preview and encoder streams may feed a tracker; the renderer picks
-        // one live source per buffer orientation class on the GL thread.
-        boolean trackingCandidate = tikTok || preview || encoder
-                || Boolean.TRUE.equals(camera1PreviewHint.get());
-        GlProxyRenderer.Proxy proxy = renderer.createProxy(original, fullMatrix, trackingCandidate);
-        if (proxy == null) {
-            log("could not create proxy, passing through");
-            return original;
-        }
-        applySize(proxy, original, widthHint, heightHint);
-        synchronized (origToProxy) {
-            origToProxy.put(original, proxy.surface);
-            proxyToOrig.put(proxy.surface, original);
-            origProxyObj.put(original, proxy);
-        }
-        log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix
-                + " trackingCandidate=" + trackingCandidate
-                + " target=" + original + " proxy=" + proxy.surface);
-        return proxy.surface;
     }
 
-    /** GL thread callback: forget every mapping that pointed at this proxy. */
+    /** GL thread callback: forget every mapping/cache that pointed at this proxy. */
     private void onProxyReleased(GlProxyRenderer.Proxy proxy) {
+        if (proxy == null) return;
         Surface orig = proxy.target;
-        synchronized (origToProxy) {
-            Surface ps = proxy.surface;
-            if (orig != null && origProxyObj.get(orig) == proxy) {
-                origToProxy.remove(orig);
-                origProxyObj.remove(orig);
+        Surface ps = proxy.surface;
+        SurfaceTexture pst = proxy.surfaceTexture;
+        synchronized (mapLock) {
+            boolean ownsOrig = false;
+            if (orig != null) {
+                GlProxyRenderer.Proxy mapped = getWeak(origProxyObj, orig);
+                if (mapped == proxy) {
+                    ownsOrig = true;
+                    origProxyObj.remove(orig);
+                    origToProxy.remove(orig);
+                }
             }
             if (ps != null) {
-                Surface mapped = proxyToOrig.remove(ps);
-                if (mapped != null && origProxyObj.get(mapped) == proxy) {
-                    origProxyObj.remove(mapped);
-                    origToProxy.remove(mapped);
+                Surface mappedOrig = proxyToOrig.remove(ps);
+                if (mappedOrig != null) {
+                    GlProxyRenderer.Proxy mp = getWeak(origProxyObj, mappedOrig);
+                    if (mp == proxy) {
+                        origProxyObj.remove(mappedOrig);
+                        origToProxy.remove(mappedOrig);
+                    }
                 }
+                removeCachesLocked(ps);
+                removeSurfaceEntriesLocked(textureToSurface, ps);
             }
+            // If a new proxy already replaced this one for the same original
+            // Surface, keep the original's metadata/mappings intact.
+            if (orig != null && ownsOrig) {
+                removeCachesLocked(orig);
+                surfaceTextureOf.remove(orig);
+                removeSurfaceEntriesLocked(textureToSurface, orig);
+                removeSurfaceEntriesLocked(camera1Surfaces, orig);
+            }
+            if (pst != null) proxyTextures.remove(pst);
         }
-        if (orig != null) {
-            // Per-surface caches of a camera session whose output is gone.
-            surfaceFormatCache.remove(orig);
-            previewCache.remove(orig);
-            encoderCache.remove(orig);
-            surfaceSizes.remove(orig);
-            passthrough.remove(orig);
-            surfaceTextureOf.remove(orig);
-            synchronized (textureToSurface) {
-                java.util.Iterator<Map.Entry<SurfaceTexture, Surface>> it =
-                        textureToSurface.entrySet().iterator();
-                while (it.hasNext()) {
-                    if (it.next().getValue() == orig) it.remove();
-                }
-            }
-            synchronized (camera1Surfaces) {
-                java.util.Iterator<Map.Entry<SurfaceTexture, Surface>> it =
-                        camera1Surfaces.entrySet().iterator();
-                while (it.hasNext()) {
-                    if (it.next().getValue() == orig) it.remove();
-                }
-            }
-            if (proxy != null && proxy.surfaceTexture != null) {
-                proxyTextures.remove(proxy.surfaceTexture);
-            }
+    }
+
+    private void removeCachesLocked(Surface s) {
+        surfaceFormatCache.remove(s);
+        previewCache.remove(s);
+        encoderCache.remove(s);
+        surfaceSizes.remove(s);
+        passthrough.remove(s);
+    }
+
+    private static void removeSurfaceEntriesLocked(
+            Map<SurfaceTexture, WeakReference<Surface>> map, Surface target) {
+        if (target == null) return;
+        Iterator<Map.Entry<SurfaceTexture, WeakReference<Surface>>> it = map.entrySet().iterator();
+        while (it.hasNext()) {
+            WeakReference<Surface> ref = it.next().getValue();
+            Surface s = ref != null ? ref.get() : null;
+            if (s == null || s == target) it.remove();
         }
     }
 
     /** Wraps a Camera1 SurfaceTexture in a target Surface for the renderer. */
     private Surface camera1SurfaceFor(SurfaceTexture tex) {
         if (tex == null) return null;
-        Surface existing = camera1Surfaces.get(tex);
+        Surface existing;
+        synchronized (mapLock) {
+            existing = getWeak(camera1Surfaces, tex);
+        }
         if (existing != null && existing.isValid()) return existing;
         Surface s = new Surface(tex);
-        camera1Surfaces.put(tex, s);
+        synchronized (mapLock) {
+            putWeak(camera1Surfaces, tex, s);
+        }
         return s;
     }
 
     /**
      * Buffer size for a Camera1 preview SurfaceTexture: what the app set on
-     * the texture, else the last Parameters.setPreviewSize, else unknown
-     * (applySize then asks SurfaceUtils / the EGL surface).
+     * the texture, else the last Parameters.setPreviewSize, else unknown.
      */
     private int[] camera1PreviewSize(SurfaceTexture tex) {
-        int[] sz = surfaceTextureSizes.get(tex);
+        int[] sz;
+        synchronized (mapLock) {
+            sz = surfaceTextureSizes.get(tex);
+        }
         if (sz != null && sz[0] > 0 && sz[1] > 0) return sz;
         int w = camera1PreviewW;
         int h = camera1PreviewH;
