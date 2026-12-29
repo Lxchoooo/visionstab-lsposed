@@ -94,6 +94,17 @@ public class MotionTracker {
     private static final float HUBER_PX = 1.0f;
     private static final float HUBER_FLOOR = 0.10f;
     private static final int HUBER_PASSES = 5;
+    // Digital zoom, dolly motion and rolling-shutter shear bend the block
+    // displacement field radially; the rigid model cannot explain them, so
+    // on zooming frames the rigid inlier count collapsed (5/28) and the
+    // frame was dropped. A similarity term (scale a) is fitted alongside
+    // translation/rotation as a nuisance parameter only: it is never sent
+    // to the renderer. It is selected when the scale is large enough to
+    // matter at the frame half-diagonal (SIM_MIN_SCALE * 160 px) and the
+    // similarity fit explains at least SIM_INLIER_MARGIN more blocks.
+    // Flat/noisy scenes stay on the rigid path untouched.
+    private static final float SIM_MIN_SCALE = 0.004f;
+    private static final int SIM_INLIER_MARGIN = 3;
 
     private final byte[] prevBuf = new byte[W * H];
     private final float[] dxs = new float[MAX_BLOCKS];
@@ -106,7 +117,10 @@ public class MotionTracker {
     private final float[] motion = new float[3];
     private final float[] fit = new float[3];
     private final float[] rw = new float[MAX_BLOCKS];
+    private final float[] rwS = new float[MAX_BLOCKS];
     private final float[] rr = new float[MAX_BLOCKS];
+    private final float[] fitSim = new float[4];
+    private final double[] normal = new double[4 * 5];
 
     private boolean hasPrev;
     private float cropFx = 1f;
@@ -214,24 +228,61 @@ public class MotionTracker {
             }
             if (!fit(count, false, fit)) break;
         }
-        // Expected landing error scales with the fitted motion; rotation
-        // counts at the 160 px half-diagonal of the 320x180 frame.
-        float mag = Math.max(Math.abs(fit[0]),
+        // Similarity Huber IRLS for the scale nuisance term.
+        for (int i = 0; i < count; i++) rwS[i] = 1f;
+        boolean simOk = fitSim(count, false, fitSim);
+        for (int pass = 0; simOk && pass < HUBER_PASSES; pass++) {
+            for (int i = 0; i < count; i++) {
+                float ex = dxs[i] - (fitSim[0] + fitSim[3] * rxs[i] - fitSim[2] * rys[i]);
+                float ey = dys[i] - (fitSim[1] + fitSim[2] * rxs[i] + fitSim[3] * rys[i]);
+                rr[i] = (float) Math.sqrt(ex * ex + ey * ey);
+            }
+            for (int i = 0; i < count; i++) {
+                float r = rr[i];
+                rwS[i] = r > HUBER_PX ? Math.max(HUBER_FLOOR, HUBER_PX / r) : 1f;
+            }
+            if (!fitSim(count, false, fitSim)) { simOk = false; }
+        }
+        // Expected landing error scales with the fitted motion: translation,
+        // rotation at the 160 px half-diagonal and (for similarity) radial
+        // scale at the same radius.
+        float magR = Math.max(Math.abs(fit[0]),
                 Math.max(Math.abs(fit[1]), 160f * Math.abs(fit[2])));
-        float grow = (mag - 1.0f) / INLIER_SPAN;
-        if (grow < 0f) grow = 0f; else if (grow > 1f) grow = 1f;
-        float inlierPx = INLIER_PX + (INLIER_MAX_PX - INLIER_PX) * grow;
-        float limit2 = inlierPx * inlierPx;
+        float limit = inlierLimit(magR);
+        float limit2 = limit * limit;
+        int inlR = 0;
+        for (int i = 0; i < count; i++) {
+            if (res2(i, fit[0], fit[1], fit[2], 0f) < limit2) inlR++;
+        }
         float tx = fit[0];
         float ty = fit[1];
         float th = fit[2];
+        float sc = 0f;
+        boolean useSim = false;
+        if (simOk && Math.abs(fitSim[3]) >= SIM_MIN_SCALE) {
+            float magS = Math.max(magR, Math.max(160f * Math.abs(fitSim[3]),
+                    Math.max(Math.abs(fitSim[0]),
+                            Math.max(Math.abs(fitSim[1]), 160f * Math.abs(fitSim[2])))));
+            float limS = inlierLimit(magS);
+            float limS2 = limS * limS;
+            int inlS = 0;
+            for (int i = 0; i < count; i++) {
+                if (res2(i, fitSim[0], fitSim[1], fitSim[2], fitSim[3]) < limS2) inlS++;
+            }
+            if (inlS >= inlR + SIM_INLIER_MARGIN) {
+                useSim = true;
+                tx = fitSim[0];
+                ty = fitSim[1];
+                th = fitSim[2];
+                sc = fitSim[3];
+                limit2 = limS2;
+            }
+        }
         int inl = 0;
         float inlSad = 0f;
         float inlW = 0f;
         for (int i = 0; i < count; i++) {
-            float ex = dxs[i] - (tx - th * rys[i]);
-            float ey = dys[i] - (ty + th * rxs[i]);
-            boolean ok = ex * ex + ey * ey < limit2;
+            boolean ok = res2(i, tx, ty, th, sc) < limit2;
             inlier[i] = ok;
             if (ok) {
                 inl++;
@@ -245,19 +296,26 @@ public class MotionTracker {
         if (inl < count) {
             // Final fit is plain LS on the inliers: after trimming there is
             // no Huber bias left to compensate for.
-            for (int i = 0; i < count; i++) rw[i] = 1f;
-            if (!fit(count, true, fit)) { failCount++; return fadeOut(); }
-            tx = fit[0];
-            ty = fit[1];
-            th = fit[2];
+            if (useSim) {
+                for (int i = 0; i < count; i++) rwS[i] = 1f;
+                if (!fitSim(count, true, fitSim)) { failCount++; return fadeOut(); }
+                tx = fitSim[0];
+                ty = fitSim[1];
+                th = fitSim[2];
+                sc = fitSim[3];
+            } else {
+                for (int i = 0; i < count; i++) rw[i] = 1f;
+                if (!fit(count, true, fit)) { failCount++; return fadeOut(); }
+                tx = fit[0];
+                ty = fit[1];
+                th = fit[2];
+            }
             inl = 0;
             inlSad = 0f;
             inlW = 0f;
             for (int i = 0; i < count; i++) {
                 if (!inlier[i]) continue;
-                float ex = dxs[i] - (tx - th * rys[i]);
-                float ey = dys[i] - (ty + th * rxs[i]);
-                if (ex * ex + ey * ey >= limit2) {
+                if (res2(i, tx, ty, th, sc) >= limit2) {
                     inlier[i] = false;
                     continue;
                 }
@@ -319,6 +377,18 @@ public class MotionTracker {
         return output();
     }
 
+    private static float inlierLimit(float mag) {
+        float grow = (mag - 1.0f) / INLIER_SPAN;
+        if (grow < 0f) grow = 0f; else if (grow > 1f) grow = 1f;
+        return INLIER_PX + (INLIER_MAX_PX - INLIER_PX) * grow;
+    }
+
+    private float res2(int i, float tx, float ty, float th, float sc) {
+        float ex = dxs[i] - (tx + sc * rxs[i] - th * rys[i]);
+        float ey = dys[i] - (ty + th * rxs[i] + sc * rys[i]);
+        return ex * ex + ey * ey;
+    }
+
     private boolean fit(int count, boolean useInliers, float[] out) {
         double sw = 0, srx = 0, sry = 0, srr = 0, rdx = 0, rdy = 0, rterm = 0;
         for (int i = 0; i < count; i++) {
@@ -347,6 +417,76 @@ public class MotionTracker {
         out[0] = (float) tx;
         out[1] = (float) ty;
         out[2] = (float) th;
+        return true;
+    }
+
+    /**
+     * Weighted similarity fit: dx = tx + a*rx - th*ry, dy = ty + th*rx + a*ry.
+     * Unknown order: [tx, ty, th, a]. Weight is weights[i] * rwS[i].
+     */
+    private boolean fitSim(int count, boolean useInliers, float[] out) {
+        double[] nm = normal;
+        java.util.Arrays.fill(nm, 0.0);
+        for (int i = 0; i < count; i++) {
+            if (useInliers && !inlier[i]) continue;
+            double w = weights[i] * rwS[i];
+            double rx = rxs[i];
+            double ry = rys[i];
+            double dx = dxs[i];
+            double dy = dys[i];
+            // dx row: [1, 0, -ry, rx]; dy row: [0, 1, rx, ry]
+            double x0 = 1.0, x1 = 0.0, x2 = -ry, x3 = rx;
+            double y0 = 0.0, y1 = 1.0, y2 = rx, y3 = ry;
+            nm[0] += w * (x0 * x0 + y0 * y0);
+            nm[1] += w * (x0 * x1 + y0 * y1);
+            nm[2] += w * (x0 * x2 + y0 * y2);
+            nm[3] += w * (x0 * x3 + y0 * y3);
+            nm[4] += w * (x0 * dx + y0 * dy);
+            nm[6] += w * (x1 * x1 + y1 * y1);
+            nm[7] += w * (x1 * x2 + y1 * y2);
+            nm[8] += w * (x1 * x3 + y1 * y3);
+            nm[9] += w * (x1 * dx + y1 * dy);
+            nm[12] += w * (x2 * x2 + y2 * y2);
+            nm[13] += w * (x2 * x3 + y2 * y3);
+            nm[14] += w * (x2 * dx + y2 * dy);
+            nm[18] += w * (x3 * x3 + y3 * y3);
+            nm[19] += w * (x3 * dx + y3 * dy);
+        }
+        double sw = nm[0];
+        if (sw < 1e-6) return false;
+        nm[5] = nm[1];
+        nm[10] = nm[2];
+        nm[11] = nm[7];
+        nm[15] = nm[3];
+        nm[16] = nm[8];
+        nm[17] = nm[13];
+        // Gauss-Jordan with partial pivoting.
+        for (int c = 0; c < 4; c++) {
+            int piv = c;
+            for (int r = c + 1; r < 4; r++) {
+                if (Math.abs(nm[r * 5 + c]) > Math.abs(nm[piv * 5 + c])) piv = r;
+            }
+            if (Math.abs(nm[piv * 5 + c]) < 1e-9) return false;
+            if (piv != c) {
+                for (int k = 0; k < 5; k++) {
+                    double tmp = nm[c * 5 + k];
+                    nm[c * 5 + k] = nm[piv * 5 + k];
+                    nm[piv * 5 + k] = tmp;
+                }
+            }
+            double diag = nm[c * 5 + c];
+            for (int k = c; k < 5; k++) nm[c * 5 + k] /= diag;
+            for (int r = 0; r < 4; r++) {
+                if (r == c) continue;
+                double f = nm[r * 5 + c];
+                if (f == 0.0) continue;
+                for (int k = c; k < 5; k++) nm[r * 5 + k] -= f * nm[c * 5 + k];
+            }
+        }
+        out[0] = (float) nm[4];
+        out[1] = (float) nm[9];
+        out[2] = (float) nm[14];
+        out[3] = (float) nm[19];
         return true;
     }
 

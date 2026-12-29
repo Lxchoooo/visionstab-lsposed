@@ -213,6 +213,38 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
         processes without a reboot; the DB was backed up before the
         wholesale scope change.
 
+- [x] Phase 2.1.8 (0.3.8):
+      - **Zoom-aware tracker (similarity nuisance fit).** Store clips
+        zoom while panning (1.4-2.8 % scale per frame, measured by the
+        independent pixel fit): on a rigid shift+rotation model the
+        periphery is 2-4 px off, the inlier count collapses to 4-7 of 28
+        and the frame is dropped. The tracker now runs a second Huber
+        IRLS pass with a similarity term
+        (`dx = tx + a*rx - th*ry`, `dy = ty + th*rx + a*ry`). `a` is a
+        nuisance parameter only and is never sent to the renderer (no
+        zoom compensation is added). The similarity model is selected
+        only when `|a| >= 0.004` (0.64 px at the 160 px half-diagonal)
+        and it keeps at least 3 more blocks inside the motion-adaptive
+        gate than the rigid model; otherwise the 0.3.7 rigid path runs
+        unchanged. `FlatProbe`/`FlatProbeNoSky` keep zero rotation bias
+        and `NoiseProbe` is identical.
+      - Local probes on the 0.3.8 tree match 0.3.6/0.3.7 on every rigid
+        probe: `TrackerChecks` ALL PASS, FailProbe fast/fastnoise 0/180,
+        burst 24/180, Ride k=1.0 1.87/1.15/0.0029 fails 0, k=1.3
+        2.51/1.68/0.0037 fails 0, k=0.7 1.26/0.72/0.0021, Policy k=1.0
+        1.98/1.31/0.0033 zoom min 0.865 maxDz 0.0070, SimStab
+        shake/fast/drift/static unchanged.
+      - Replay gains (same frames, same zoom policy):
+        * new 15.0 s / 24.5 fps clip: fails 57/369 -> 19/369 (5 %),
+          mean inliers 11.7 -> 14.5, zoom min 0.816 -> 0.823, mean
+          0.900 -> 0.886, max step 0.0207 -> 0.0156, rms step
+          0.0031 -> 0.0026, coverage trim 81 -> 75 frames, meanFit
+          0.9688 -> 0.9807.
+        * 22.5 s / 29.5 fps clip: fails 122/664 -> 88/664 (13 %),
+          mean inliers 12.3 -> 14.2, applied zoom mean 0.857 -> 0.854.
+        * 19.1 s / 44.2 fps clip: fails 142/847 -> 93/847 (11 %),
+          mean inliers 17.7 -> 18.7, applied zoom mean 0.880 -> 0.874.
+
 ## Install
 
 1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
