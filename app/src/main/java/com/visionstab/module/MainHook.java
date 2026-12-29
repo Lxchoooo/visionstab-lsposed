@@ -1382,7 +1382,7 @@ public class MainHook implements IXposedHookLoadPackage {
             boolean fullMatrix = !tikTok && !encoder;
             boolean trackingCandidate = tikTok || preview || encoder || camera1Hint;
             GlProxyRenderer.Proxy proxy = renderer.createProxy(
-                    original, fullMatrix, trackingCandidate);
+                    original, fullMatrix, trackingCandidate, encoder);
             if (proxy == null) {
                 log("could not create proxy, passing through");
                 return original;
@@ -1403,7 +1403,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 putWeak(origProxyObj, original, proxy);
             }
             log("proxy created for target surface fullMatrix=" + proxy.applyFullMatrix
-                    + " trackingCandidate=" + trackingCandidate
+                    + " trackingCandidate=" + trackingCandidate + " encoder=" + proxy.isEncoder
                     + " target=" + original + " proxy=" + psurface);
             return psurface;
         }

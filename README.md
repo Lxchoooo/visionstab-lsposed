@@ -362,6 +362,46 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
         zoom/coverage checks pass). Full Android/Gradle build and on-device
         EGL/camera behavior still need CI and device testing.
 
+- [x] Phase 2.2.1 (0.4.1):
+  - **Recording cadence judder fixed (encoder PTS).** Analysis of the latest
+    MotoCam clip (`VID_20261229_191617495.mp4`, 651 frames, 21.6 s, mean
+    30.14 fps) showed synthetic timestamp jitter: 63/651 intervals >= 38 ms
+    (max 59.9 ms) and 21 < 28 ms, yet motion magnitude was independent of
+    the reported interval (dt medians were 32.2-32.8 ms in all four motion
+    quartiles; the 60 ms gap carried normal 1-frame motion). Pre-module
+    MotoCam 60 fps clips (Dec 16-19) show exact 16.7 ms cadence (e.g. 816
+    frames, 0 intervals >= 38 ms) and SmoothCam's own 30 fps clip has 33.3 ms
+    cadence (only 3/543 >= 38 ms), so the camera capture is steady; the
+    module's encoder proxy was stamping frames with
+    `eglSwapBuffers` queue time on the shared GL thread. `GlProxyRenderer`
+    now captures `SurfaceTexture.getTimestamp()` (camera sensor PTS) after
+    `updateTexImage` and forwards it with `EGLExt.eglPresentationTimeANDROID`
+    before swapping each encoder proxy (monotonic fallback to `nanoTime` if
+    missing; preview/display proxies untouched, HDR/10-bit encoders still
+    pass through). MediaCodec now writes the sensor cadence to the MP4
+    instead of GL scheduling jitter.
+  - **Tracker failures freeze instead of decaying (`MotionTracker.hold()`).**
+    During the recording window LSPosed logged 20, 33 and 17 failed matches
+    per 90 frames while panning. `fadeOut()` moved the crop by 20 % of the
+    pending offset on every failed frame, so a burst of failures drifted the
+    virtual camera and each re-acquisition jumped back. Match/fit failures
+    now hold the current compensation unchanged; `fadeOut()` remains only for
+    real timestamp gaps (`dt <= 0` or `> 0.5 s`). Replaying raw pre-module
+    clips and the latest clip against an offline-measured raw camera path:
+    residual jitter reduction improved 24.7 -> 43.4 % (1219), -42.3 -> 16.1 %
+    (1218), 4.2 -> 16.1 % (SmoothCam) and 25.2 -> 30.3 % (latest clip), with
+    0 compensation movement on failed frames.
+  - Tracker filter/clamp variants (lower cutoff, larger `MAX_SHIFT`/
+    `MAX_ROT`, lower `ZOOM_MIN`) were simulated with the renderer's zoom/
+    coverage follower and gave no consistent gain (larger limits worsened
+    1218 and barely changed applied residual after coverage trim), so 0.4.0
+    smoothing/crop values are kept.
+  - Verification: all Java sources compile with `javac -Xlint:all`, the
+    synthetic Probe passes all 5 sequences and zoom/coverage checks (0 fails,
+    71-82 % jitter reduction). On-device build/EGL behavior is verified via
+    CI and a fresh recording after install (the new PTS path cannot be
+    exercised without the camera UI).
+
 ## Install
 
 1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the

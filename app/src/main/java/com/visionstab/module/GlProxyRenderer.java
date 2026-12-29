@@ -6,6 +6,7 @@ import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
+import android.opengl.EGLExt;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
 import android.os.Handler;
@@ -61,6 +62,8 @@ public class GlProxyRenderer {
         public boolean applyFullMatrix = true;
         /** Preview / encoder streams may feed a tracker if their class has no live source. */
         public boolean trackingCandidate;
+        /** True for MediaCodec/MediaRecorder input surfaces: forward camera PTS. */
+        public boolean isEncoder;
         boolean isSource;
         public int bufW;
         public int bufH;
@@ -77,6 +80,11 @@ public class GlProxyRenderer {
         int createFailCount;
         long lastCreateFailLogNanos;
         long lastErrorLogNanos;
+        /** Last presentation timestamp queued to the encoder surface. */
+        long lastPresentationNanos;
+        /** Constant shift applied if sensor PTS starts after a fallback PTS. */
+        long sensorPtsOffset;
+        boolean presentationFailedLogged;
     }
 
     /** Notified on the GL thread when a dead proxy is torn down. */
@@ -269,7 +277,7 @@ public class GlProxyRenderer {
     }
 
     public Proxy createProxy(final Surface target, final boolean applyFullMatrix,
-                             final boolean trackingCandidate) {
+                             final boolean trackingCandidate, final boolean encoder) {
         try {
             if (!initLatch.await(2, TimeUnit.SECONDS) || initFailed) {
                 log("EGL init failed or timed out");
@@ -297,6 +305,7 @@ public class GlProxyRenderer {
                 p.target = target;
                 p.applyFullMatrix = applyFullMatrix;
                 p.trackingCandidate = trackingCandidate;
+                p.isEncoder = encoder;
 
                 int[] tex = new int[1];
                 GLES20.glGenTextures(1, tex, 0);
@@ -501,6 +510,10 @@ public class GlProxyRenderer {
         long prevRender = p.lastRenderNanos;
         try {
             pst.updateTexImage();
+            // Camera sensor timestamp of this frame (System.nanoTime timebase).
+            // Kept for the tracker and forwarded to encoder input surfaces so
+            // MediaCodec writes sensor PTS instead of GL queue-time jitter.
+            long frameStamp = pst.getTimestamp();
             if (p.applyFullMatrix) {
                 pst.getTransformMatrix(p.matrix);
             } else {
@@ -515,7 +528,8 @@ public class GlProxyRenderer {
             }
             if (!p.loggedGeom) {
                 p.loggedGeom = true;
-                log("geom fullMatrix=" + p.applyFullMatrix + " buffer=" + p.bufW + "x" + p.bufH
+                log("geom fullMatrix=" + p.applyFullMatrix + " encoder=" + p.isEncoder
+                        + " buffer=" + p.bufW + "x" + p.bufH
                         + " aspect=" + p.aspect + " matrix=[" + p.matrix[0] + "," + p.matrix[1] + ","
                         + p.matrix[4] + "," + p.matrix[5] + ","
                         + p.matrix[12] + "," + p.matrix[13] + "]");
@@ -593,7 +607,7 @@ public class GlProxyRenderer {
                 log("tracking source (" + ts.name + "): buffer " + p.bufW + "x" + p.bufH);
             }
             if (p.isSource && ts.source == p) {
-                trackFrame(p, ts, now);
+                trackFrame(p, ts, now, frameStamp);
             } else if (idle && ts.known) {
                 // The stream that fed this orientation class went silent; do
                 // not keep a frozen offset/zoom on a stream that is still live.
@@ -647,6 +661,42 @@ public class GlProxyRenderer {
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
             GLES20.glDisableVertexAttribArray(attribPos);
 
+            if (p.isEncoder) {
+                // MediaCodec uses the buffer timestamp as the video PTS. Without
+                // this, the encoder surface stamps each frame with the moment
+                // our GL thread calls eglSwapBuffers, so tracking/render
+                // scheduling jitter becomes visible cadence judder in the file
+                // (measured on 0.4.0: 63/651 frame gaps >=38 ms around a 33 ms
+                // mean, while content motion stayed a steady 30 fps). Forward
+                // the camera timestamp captured above, keeping it strictly
+                // monotonic for MediaCodec. If a fallback timestamp already
+                // moved the clock past the sensor clock, shift the whole
+                // sensor timeline once (constant offset keeps the cadence
+                // exact instead of sending every later frame down fallback).
+                long pts;
+                if (frameStamp > 0L) {
+                    pts = frameStamp + p.sensorPtsOffset;
+                    if (p.lastPresentationNanos > 0L && pts <= p.lastPresentationNanos) {
+                        long shift = p.lastPresentationNanos + 1_000_000L - pts;
+                        p.sensorPtsOffset += shift;
+                        pts += shift;
+                    }
+                } else {
+                    pts = now;
+                    if (p.lastPresentationNanos > 0L && pts <= p.lastPresentationNanos) {
+                        pts = p.lastPresentationNanos + 1_000_000L;
+                    }
+                }
+                if (EGLExt.eglPresentationTimeANDROID(display, p.eglSurface, pts)) {
+                    p.lastPresentationNanos = pts;
+                } else if (!p.presentationFailedLogged) {
+                    p.presentationFailedLogged = true;
+                    log("eglPresentationTimeANDROID failed err=0x"
+                            + Integer.toHexString(EGL14.eglGetError())
+                            + " target=" + p.target);
+                }
+            }
+
             if (EGL14.eglSwapBuffers(display, p.eglSurface)) {
                 p.lastRenderNanos = now;
             }
@@ -699,7 +749,7 @@ public class GlProxyRenderer {
     }
 
     /** Runs on the GL thread right after updateTexImage, before the main draw. */
-    private void trackFrame(Proxy p, TrackingState state, long nowNanos) {
+    private void trackFrame(Proxy p, TrackingState state, long nowNanos, long frameStamp) {
         // Liveness is recorded even when tracking is unavailable, otherwise
         // every candidate proxy would keep re-claiming the source slot.
         state.lastFrameNanos = nowNanos;
@@ -747,8 +797,7 @@ public class GlProxyRenderer {
             readBuffer.get(rgbaScratch, 0, bytes);
             byte[] grayScratch = state.portrait ? grayScratchPortrait : grayScratchLandscape;
             toGrayFlipped(rgbaScratch, grayScratch, tw, th);
-            long stamp = st.getTimestamp();
-            if (stamp <= 0L) stamp = nowNanos;
+            long stamp = frameStamp > 0L ? frameStamp : nowNanos;
             long glEnd = System.nanoTime();
             float[] comp = state.tracker.process(grayScratch, stamp, fx, fy);
             long matchEnd = System.nanoTime();

@@ -330,10 +330,10 @@ public class MotionTracker {
         lastBlocks = count;
         lastInliers = 0;
         lastSad = 0f;
-        if (count < 8) { failCount++; return fadeOut(); }
+        if (count < 8) { failCount++; return hold(); }
 
         for (int i = 0; i < count; i++) rw[i] = 1f;
-        if (!fit(count, false, fit)) { failCount++; return fadeOut(); }
+        if (!fit(count, false, fit)) { failCount++; return hold(); }
         for (int pass = 0; pass < HUBER_PASSES; pass++) {
             for (int i = 0; i < count; i++) {
                 float ex = dxs[i] - (fit[0] - fit[2] * rys[i]);
@@ -410,20 +410,20 @@ public class MotionTracker {
         }
         lastInliers = inl;
         lastSad = inlW > 0f ? inlSad / inlW : 0f;
-        if (inl < 8 || inl < count * MIN_INLIER_FRACTION) { failCount++; return fadeOut(); }
+        if (inl < 8 || inl < count * MIN_INLIER_FRACTION) { failCount++; return hold(); }
         if (inl < count) {
             // Final fit is plain LS on the inliers: after trimming there is
             // no Huber bias left to compensate for.
             if (useSim) {
                 for (int i = 0; i < count; i++) rwS[i] = 1f;
-                if (!fitSim(count, true, fitSim)) { failCount++; return fadeOut(); }
+                if (!fitSim(count, true, fitSim)) { failCount++; return hold(); }
                 tx = fitSim[0];
                 ty = fitSim[1];
                 th = fitSim[2];
                 sc = fitSim[3];
             } else {
                 for (int i = 0; i < count; i++) rw[i] = 1f;
-                if (!fit(count, true, fit)) { failCount++; return fadeOut(); }
+                if (!fit(count, true, fit)) { failCount++; return hold(); }
                 tx = fit[0];
                 ty = fit[1];
                 th = fit[2];
@@ -443,9 +443,9 @@ public class MotionTracker {
             }
             lastInliers = inl;
             lastSad = inlW > 0f ? inlSad / inlW : 0f;
-            if (inl < 8) { failCount++; return fadeOut(); }
+            if (inl < 8) { failCount++; return hold(); }
         }
-        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) { failCount++; return fadeOut(); }
+        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) { failCount++; return hold(); }
 
         // Remember the accepted rigid/similarity motion for the next frame's
         // search ordering (prediction only; it does not alter the fit).
@@ -508,6 +508,20 @@ public class MotionTracker {
         motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT), DEADBAND_T);
         motion[2] = deadband(clamp(posA - smoothA2, MAX_ROT), DEADBAND_ROT);
         return motion;
+    }
+
+    /**
+     * Match/fit failure (motion blur, low texture, a fast pan leaving the
+     * search window): freeze the virtual camera instead of decaying the
+     * compensation. fadeOut() moved the crop by up to 20 % of the pending
+     * offset on every failed frame, so a burst of failures during movement
+     * added an artificial drift and each re-acquisition jumped back - visible
+     * as stutter while panning. Holding the current compensation keeps the
+     * frame sequence continuous; the path filter relaxes it once tracking
+     * resumes. A real timestamp gap (> GAP_DT) still eases out via fadeOut().
+     */
+    private float[] hold() {
+        return output();
     }
 
     /** Eases the pending compensation towards zero after a cut or a gap. */
