@@ -16,9 +16,14 @@ package com.visionstab.module;
  * refitted. Flat blocks (low gradient energy) get a small weight so a
  * featureless sky or wall cannot drag the fit.
  *
- * The trajectory is smoothed with a cascade of two EMA stages, which gives
- * a steeper roll-off than a single EMA at the same pass band: hand shake is
- * removed more completely while slow pans still pass through.
+ * Translation follows the camera path with a constant-velocity alpha-beta
+ * tracker (steady-state Kalman filter, critically damped): unlike a low-pass
+ * cascade it has zero steady-state lag on a constant pan, so an intentional
+ * pan does not park against the compensation clamp and keep the crop margin
+ * pinned. Its state is projected back inside the clamp budget every frame
+ * (black-border constraint), as in online EIS Kalman filtering. Rotation
+ * keeps the cascade of two EMA stages, whose steeper high-frequency roll-off
+ * suits the noisier rotation estimate.
  *
  * Output (buffer fractions, s right and t down; angle in radians in the
  * same sense):
@@ -129,11 +134,13 @@ public class MotionTracker {
     private float posX;
     private float posY;
     private float posA;
+    /** Alpha-beta path estimate for translation (the smooth virtual camera). */
     private float smoothX;
     private float smoothY;
+    private float velX;
+    private float velY;
+    /** Two-stage EMA path estimate for rotation. */
     private float smoothA;
-    private float smoothX2;
-    private float smoothY2;
     private float smoothA2;
     private float panSpeed;
     private long lastNanos;
@@ -150,7 +157,8 @@ public class MotionTracker {
         hasPrev = false;
         posX = posY = posA = 0f;
         smoothX = smoothY = smoothA = 0f;
-        smoothX2 = smoothY2 = smoothA2 = 0f;
+        velX = velY = 0f;
+        smoothA2 = 0f;
         lastBlocks = 0;
         lastInliers = 0;
         lastSad = 0f;
@@ -187,6 +195,8 @@ public class MotionTracker {
             cropFx = cropX;
             cropFy = cropY;
             panSpeed *= 0.5f;
+            velX = 0f;
+            velY = 0f;
             return fadeOut();
         }
         cropFx = cropX;
@@ -345,35 +355,52 @@ public class MotionTracker {
         float alpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * cutoff * dt));
         if (alpha < 0.02f) alpha = 0.02f;
         if (alpha > 0.6f) alpha = 0.6f;
+        // Constant-velocity alpha-beta step (steady-state Kalman with white
+        // acceleration noise), critically damped: beta = alpha^2 / (2-alpha).
+        // A constant pan has zero steady-state position error.
+        float beta = alpha * alpha / (2f - alpha);
+        float prevSmoothX = smoothX;
+        float prevSmoothY = smoothY;
+        float predX = smoothX + velX * dt;
+        float predY = smoothY + velY * dt;
+        float ex = posX - predX;
+        float ey = posY - predY;
+        smoothX = predX + alpha * ex;
+        smoothY = predY + alpha * ey;
+        velX += beta * ex / dt;
+        velY += beta * ey / dt;
+        // Black-border constraint: project the path estimate so the applied
+        // compensation stays inside the clamp budget. The velocity state is
+        // left alone so the filter keeps converging on the pan.
+        if (posX - smoothX > MAX_SHIFT) smoothX = posX - MAX_SHIFT;
+        else if (posX - smoothX < -MAX_SHIFT) smoothX = posX + MAX_SHIFT;
+        if (posY - smoothY > MAX_SHIFT) smoothY = posY - MAX_SHIFT;
+        else if (posY - smoothY < -MAX_SHIFT) smoothY = posY + MAX_SHIFT;
         float rotCutoff = 0.40f + 0.8f * adapt;
         float rotAlpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * rotCutoff * dt));
         if (rotAlpha < 0.015f) rotAlpha = 0.015f;
         if (rotAlpha > 0.45f) rotAlpha = 0.45f;
-        float prevSmoothX = smoothX2;
-        float prevSmoothY = smoothY2;
-        smoothX += alpha * (posX - smoothX);
-        smoothY += alpha * (posY - smoothY);
         smoothA += rotAlpha * (posA - smoothA);
-        smoothX2 += alpha * (smoothX - smoothX2);
-        smoothY2 += alpha * (smoothY - smoothY2);
         smoothA2 += rotAlpha * (smoothA - smoothA2);
-        float panNow = (float) Math.hypot(smoothX2 - prevSmoothX, smoothY2 - prevSmoothY) / dt;
+        float panNow = (float) Math.hypot(smoothX - prevSmoothX, smoothY - prevSmoothY) / dt;
         panSpeed += 0.08f * (panNow - panSpeed);
         return output();
     }
 
     private float[] output() {
-        motion[0] = deadband(clamp(posX - smoothX2, MAX_SHIFT), DEADBAND_S);
-        motion[1] = deadband(clamp(posY - smoothY2, MAX_SHIFT), DEADBAND_T);
+        motion[0] = deadband(clamp(posX - smoothX, MAX_SHIFT), DEADBAND_S);
+        motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT), DEADBAND_T);
         motion[2] = deadband(clamp(posA - smoothA2, MAX_ROT), DEADBAND_ROT);
         return motion;
     }
 
     /** Eases the pending compensation towards zero after a cut or a gap. */
     private float[] fadeOut() {
-        posX = smoothX2 + (posX - smoothX2) * FADE;
-        posY = smoothY2 + (posY - smoothY2) * FADE;
+        posX = smoothX + (posX - smoothX) * FADE;
+        posY = smoothY + (posY - smoothY) * FADE;
         posA = smoothA2 + (posA - smoothA2) * FADE;
+        velX *= FADE;
+        velY *= FADE;
         return output();
     }
 

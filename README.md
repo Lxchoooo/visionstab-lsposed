@@ -245,6 +245,52 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
         * 19.1 s / 44.2 fps clip: fails 142/847 -> 93/847 (11 %),
           mean inliers 17.7 -> 18.7, applied zoom mean 0.880 -> 0.874.
 
+- [x] Phase 2.1.9 (0.3.9):
+      - Electronic image stabilization (EIS) pass. Real EIS estimates the
+        global camera path, keeps a smooth virtual camera trajectory
+        (Grundmann et al. 2011; Erturk 2002; Jia & Evans 2017 online
+        constrained Kalman), warps frames to follow it and crops/zooms to
+        hide the borders. The module already had vision motion estimation
+        (now similarity, 0.3.8), the warp and the dynamic crop; the missing
+        piece was the path smoother.
+      - Translation smoothing in `MotionTracker` now uses a
+        constant-velocity alpha-beta tracker (steady-state Kalman,
+        critically damped, `beta = alpha^2/(2-alpha)`) instead of the
+        two-stage EMA cascade, with the state projected back inside the
+        +-MAX_SHIFT black-border budget every frame (estimate projection,
+        as in constrained online EIS). It has zero steady-state lag on a
+        constant pan: panning no longer parks the compensation against the
+        clamp, so the clamp stops chopping the shake during pans. Rotation
+        keeps the 0.3.8 EMA cascade (steeper high-frequency roll-off, the
+        rotation estimate is noisier). `GlProxyRenderer` and `MainHook` are
+        unchanged.
+      - Local probes (0.3.9 vs 0.3.8): `TrackerChecks` ALL PASS, FailProbe
+        fast/fastnoise 0/180, burst 24/180, comp jump rms x 2.34 -> 1.69,
+        y 1.48 -> 1.23; Ride k=1.0 1.87/1.15/0.0029 -> 0.97/0.94/0.0028
+        (fails 0, sat s/t 36/19 -> 0/0), k=1.3 2.51/1.68/0.0037 ->
+        1.41/1.29/0.0035 (sat s/t 43/31 -> 0/4), k=0.7 1.26/0.72/0.0021
+        -> 0.67/0.68/0.0021; Policy k=1.0 1.98/1.31/0.0033 -> 1.06/1.04/
+        0.0029, zoom min 0.865 -> 0.906, mean 0.892 -> 0.918, sumAbs
+        0.29 -> 0.21; NoiseProbe sigma=10 0.034/0.059 px; SimStab
+        shake/fast/drift/static zip, clamp samples fast 4172 -> 2816,
+        shake 1867 -> 18, at the cost of slightly higher residual on the
+        pure high-frequency shake profile (0.45 -> 0.78 px at 320 px).
+      - Replays (same frames, same zoom policy), 0.3.9: new clip fails
+        19/369, sat s/t/r 0/8/15 (0.3.8: 33/114/19), meanAbs s 0.0066
+        t 0.0134 (0.3.8: 0.0243/0.0367), coverage trim active 45/369
+        (0.3.8: 75), applied zoom mean 0.931 (0.3.8: 0.886). v35 clip:
+        fails 88/664, sat 1/12/157, trim 110/664, zoom mean 0.911. v1243
+        clip: fails 93/847, sat 1/44/104, trim 167/847, zoom mean 0.915.
+        Independent pixel check (`CompareTracks`): rot hp rms 0.00754 ->
+        0.00758, peak 0.03408 -> 0.03289.
+      - Universal scope: 44 camera packages added for mid=32 through
+        `/data/adb/lspd/cli scope add` (every on-device package declaring
+        `android.permission.CAMERA`, user 0) plus the `auto_include` row
+        32|0. `auto_include` covers every later install regardless of
+        permission: `com.androidcode.app` entered the scope by itself and
+        the table now has 45 rows. `scripts/scope_all.sh` reproduces the
+        setup on any Vector-TS device.
+
 ## Install
 
 1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
@@ -257,17 +303,15 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
      whichever process it is loaded into.
    - Vector-TS / scripted, all camera-capable apps on user 0:
      ```sh
-     set --
-     for p in $(pm list packages | cut -d: -f2); do
-       dumpsys package "$p" | grep -q 'android.permission.CAMERA' && set -- "$@" "$p/0"
-     done
-     /data/adb/lspd/cli scope add com.visionstab.module "$@"
-     sqlite3 /data/adb/lspd/config/modules_config.db \
-       "INSERT OR IGNORE INTO auto_include(mid,user_id) SELECT mid,0 FROM modules WHERE module_pkg_name='com.visionstab.module';"
+     su -c 'sh scripts/scope_all.sh'
      ```
-     The `auto_include` row is the CLI equivalent of the manager's
-     "include new apps" toggle: apps installed later enter the scope
-     automatically.
+     The script enumerates every package declaring
+     `android.permission.CAMERA`, calls `/data/adb/lspd/cli scope add`
+     for them and writes the `auto_include` row (the CLI equivalent of
+     the manager's "include new apps" toggle). Verified on this device:
+     44 packages + auto_include 32|0. Stock LSPosed has no CLI: use the
+     manager's recommended scope from `xposed_scope` and add the camera
+     apps you use.
    Force-stop the app (or just reopen it) after it enters the scope;
    scope changes apply to new processes and need no reboot.
 4. Logs: `adb logcat | grep VisionStab` (tag `Xposed`).
