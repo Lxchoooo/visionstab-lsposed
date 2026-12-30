@@ -36,8 +36,12 @@ package com.visionstab.module;
  * pan does not park against the compensation clamp and keep the crop margin
  * pinned. Its state is projected back inside the clamp budget every frame
  * (black-border constraint), as in online EIS Kalman filtering. Rotation
- * keeps the cascade of two EMA stages, whose steeper high-frequency roll-off
- * suits the noisier rotation estimate.
+ * uses the same alpha-beta form with a fixed 0.70 Hz cutoff and a reduced
+ * velocity gain (0.25 of the critically damped beta): a steady rotation pan
+ * does not build up counter-rotation against the crop clamp, while the lower
+ * cutoff and slower velocity state avoid passing the high-frequency jitter
+ * that dominates the noisier rotation estimate. Its state is projected
+ * inside the same clamp budget.
  *
  * Output (buffer fractions, s right and t down; angle in radians in the
  * same sense):
@@ -209,9 +213,9 @@ public class MotionTracker {
     private float smoothY;
     private float velX;
     private float velY;
-    /** Two-stage EMA path estimate for rotation. */
+    /** Alpha-beta path estimate and velocity for rotation. */
     private float smoothA;
-    private float smoothA2;
+    private float velA;
     private float panSpeed;
     private long lastNanos;
     // Last accepted motion in FBO pixels (used only to order the SAD search
@@ -266,8 +270,7 @@ public class MotionTracker {
         hasPrev = false;
         posX = posY = posA = 0f;
         smoothX = smoothY = smoothA = 0f;
-        velX = velY = 0f;
-        smoothA2 = 0f;
+        velX = velY = velA = 0f;
         lastBlocks = 0;
         lastInliers = 0;
         lastSad = 0f;
@@ -327,6 +330,7 @@ public class MotionTracker {
             panSpeed *= 0.5f;
             velX = 0f;
             velY = 0f;
+            velA = 0f;
             hasLastMotion = false;
             failStreak = 0;
             stepVelS = stepVelT = stepVelA = 0f;
@@ -579,12 +583,21 @@ public class MotionTracker {
         else if (posX - smoothX < -MAX_SHIFT) smoothX = posX + MAX_SHIFT;
         if (posY - smoothY > MAX_SHIFT) smoothY = posY - MAX_SHIFT;
         else if (posY - smoothY < -MAX_SHIFT) smoothY = posY + MAX_SHIFT;
-        float rotCutoff = 0.40f + 0.8f * adapt;
+        // Rotation alpha-beta, fixed 0.70 Hz cutoff. The 0.25 beta scale
+        // gives a slower velocity pole (less high-frequency gain) while a
+        // steady rotation pan still converges to zero lag. Project the state
+        // back inside MAX_ROT so it cannot wind up against the output clamp.
+        float rotCutoff = 0.70f;
         float rotAlpha = (float) (1.0 - Math.exp(-2.0 * Math.PI * rotCutoff * dt));
         if (rotAlpha < 0.015f) rotAlpha = 0.015f;
         if (rotAlpha > 0.45f) rotAlpha = 0.45f;
-        smoothA += rotAlpha * (posA - smoothA);
-        smoothA2 += rotAlpha * (smoothA - smoothA2);
+        float rotBeta = 0.25f * rotAlpha * rotAlpha / (2f - rotAlpha);
+        float predA = smoothA + velA * dt;
+        float errA = posA - predA;
+        smoothA = predA + rotAlpha * errA;
+        velA += rotBeta * errA / dt;
+        if (posA - smoothA > MAX_ROT) smoothA = posA - MAX_ROT;
+        else if (posA - smoothA < -MAX_ROT) smoothA = posA + MAX_ROT;
         float panNow = (float) Math.hypot(smoothX - prevSmoothX, smoothY - prevSmoothY) / dt;
         panSpeed += 0.08f * (panNow - panSpeed);
         return output();
@@ -611,7 +624,7 @@ public class MotionTracker {
     private float[] output() {
         motion[0] = deadband(clamp(posX - smoothX, MAX_SHIFT), DEADBAND_S);
         motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT), DEADBAND_T);
-        motion[2] = deadband(clamp(posA - smoothA2, MAX_ROT), DEADBAND_ROT);
+        motion[2] = deadband(clamp(posA - smoothA, MAX_ROT), DEADBAND_ROT);
         return motion;
     }
 
@@ -633,9 +646,10 @@ public class MotionTracker {
     private float[] fadeOut() {
         posX = smoothX + (posX - smoothX) * FADE;
         posY = smoothY + (posY - smoothY) * FADE;
-        posA = smoothA2 + (posA - smoothA2) * FADE;
+        posA = smoothA + (posA - smoothA) * FADE;
         velX *= FADE;
         velY *= FADE;
+        velA *= FADE;
         return output();
     }
 

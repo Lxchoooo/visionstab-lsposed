@@ -474,6 +474,33 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     unchanged: Camera1 recording is preview-only, HDR/10-bit streams pass
     through, low-texture motion can still defeat matching, and the affine
     fit is not a substitute for per-row rolling-shutter correction.
+- [x] Phase 2.2.3 (0.4.3):
+  - **Rotation alpha-beta filter stops panning from winding against the
+    clamp.** Rotation previously used a cascade of two EMAs whose lag grew
+    during a sustained rotation pan, building counter-rotation until the
+    crop clamp pinned it. It now uses the same constant-velocity alpha-beta
+    form as translation, with a fixed 0.70 Hz cutoff and a reduced velocity
+    gain (0.25 of the critically damped beta), projected back inside
+    `MAX_ROT` every frame. The lower cutoff and slower velocity pole keep
+    high-frequency jitter from the noisier rotation estimate out, while a
+    steady rotation pan converges to zero lag instead of saturating the
+    clamp.
+  - **Offline sweep and replay evidence.** A filter sweep over six real
+    device clips and ten synthetic scenes selected the fixed 0.70 Hz /
+    0.25-beta configuration with projection. Replaying the full tracker on
+    the clips keeps tracker failures and shift reduction unchanged and
+    improves rotation jitter reduction on all six: `new1229` 40.9 -> 49.8 %,
+    `raw1219` -18.7 -> -15.1 %, `raw1218` 14.6 -> 15.7 %, `raw1217` 14.2 ->
+    18.0 %, `smoothcam` -46.6 -> -36.8 %, `out1229` 10.1 -> 15.1 %. On the
+    synthetic scenes most improve (`smooth` +8.1, `lowtex` +4.3,
+    `stress_blur` +2.3, `shake_s6` +2.3, `fastpan_s6` +1.6 percentage
+    points), with small rotation-reduction regressions on `fastpan_s0`
+    (-2.5), `shake_s0` (-2.5) and `stress_sharp` (-3.6) and no new failures
+    or clamp saturation. The tradeoff gives up some synthetic high-frequency
+    rotation smoothing for large real-clip pan gains. This does not change
+    translation, zoom, coverage, or failure handling.
+  - Verification: all module Java sources compile with `javac` (Android API
+    34 + Xposed API 82). Known limits unchanged.
 
 ## Install
 
