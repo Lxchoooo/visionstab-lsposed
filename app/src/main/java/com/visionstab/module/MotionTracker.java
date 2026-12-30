@@ -23,8 +23,12 @@ package com.visionstab.module;
  * (dx = tx - th*ry, dy = ty + th*rx): first with 5 Huber IRLS passes so
  * blur/shutter/zoom-parallax outliers cannot drag the model, then the
  * inliers are re-selected with a motion-adaptive radius (1.5 to 2.5 px) and
- * refitted. Flat blocks (low gradient energy) get a small weight so a
- * featureless sky or wall cannot drag the fit.
+ * refitted. A similarity nuisance fit handles zoom/dolly expansion; an
+ * affine nuisance fit also absorbs rolling-shutter row shear and finds
+ * rotation from the x-dependent y term (c), which row shear cannot fake.
+ * Affine is selected only when it explains at least two more inliers than
+ * the rigid/similarity fit. Flat blocks (low gradient energy) get a small
+ * weight so a featureless sky or wall cannot drag the fit.
  *
  * Translation follows the camera path with a constant-velocity alpha-beta
  * tracker (steady-state Kalman filter, critically damped): unlike a low-pass
@@ -53,26 +57,26 @@ public class MotionTracker {
 
     private static final int BLOCK = 16;
     private static final int HALF = BLOCK / 2;
-    // 12 px at 320x180 = 3.75% of frame width per frame. A 16 px search was
-    // tried for 0.3.5 and rejected: in SimStab "fast" it quadrupled the
-    // failed frames (12 vs 3 of 180) and nearly doubled the residual
-    // rotation (0.0018 vs 0.0009 rad) because wider coarse search picks
-    // false correspondences on self-similar texture.
-    private static final int SEARCH = 12;
+    // 18 px at 320x180 = 5.6% of frame width per frame. The 0.4.1 12 px
+    // window left 9-14 frame failure bursts on hand-held MotoCam clips when
+    // pan speed exceeded 3.75%/frame. Coarse matching now samples every 2 px
+    // and refines the two best separated coarse peaks at full resolution, so
+    // the wider search does not fall into the nearest false peak.
+    private static final int SEARCH = 18;
     private static final int REFINE = 2;
     private static final int COARSE_STEP = 2;
     private static final int MAX_BLOCKS = 32;
     // 7x4 / 4x7 block centres, symmetric about the frame centre so the
     // rotation term of the fit is not biased by an off-centre sample cloud.
-    // Every centre keeps at least HALF+SEARCH+REFINE+1 = 23 px rim inside
-    // the frame.
+    // Every centre keeps at least HALF+SEARCH+REFINE+1 = 29 px rim inside
+    // the frame (search + refine + subpixel + half block).
     private final int W;
     private final int H;
     private final int[] gridX;
     private final int[] gridY;
     // Coarse and refine candidate offsets sorted by distance from the centre.
-    private static final int[] COARSE_DX = new int[169];
-    private static final int[] COARSE_DY = new int[169];
+    private static final int[] COARSE_DX = new int[361];
+    private static final int[] COARSE_DY = new int[361];
     private static final int[] REFINE_DX = new int[25];
     private static final int[] REFINE_DY = new int[25];
 
@@ -116,12 +120,6 @@ public class MotionTracker {
         }
     }
 
-    private static int[] grid(int start, int step, int count) {
-        int[] out = new int[count];
-        for (int i = 0; i < count; i++) out[i] = start + step * i;
-        return out;
-    }
-
     private static final float MAX_SHIFT = 0.06f;
     private static final float MAX_ROT = 0.05f;
     private static final float MAX_STEP_SHIFT = 0.05f;
@@ -151,6 +149,8 @@ public class MotionTracker {
     private static final float INLIER_MAX_PX = 2.5f;
     private static final float INLIER_SPAN = 4.0f;
     private static final float GAP_DT = 0.5f;
+    private static final int COAST_FRAMES = 2;
+    private static final float COAST_DECAY = 0.5f;
     private static final float MIN_INLIER_FRACTION = 0.28f;
     // Huber IRLS on the rigid fit: residuals above HUBER_PX get weight
     // HUBER_PX / r, floored at HUBER_FLOOR so a few bad blocks cannot
@@ -171,6 +171,12 @@ public class MotionTracker {
     // Flat/noisy scenes stay on the rigid path untouched.
     private static final float SIM_MIN_SCALE = 0.004f;
     private static final int SIM_INLIER_MARGIN = 3;
+    // Affine nuisance fit: generalises the similarity fit with independent
+    // x/y scale and shear. Rolling shutter makes each row lag by a different
+    // fraction of the readout, which adds a row-dependent shift during fast
+    // pans that rigid/similarity fits turn into biased rotation. Rotation is
+    // read from the x-dependent dy term (c), which row shear cannot fake.
+    private static final int AFFINE_INLIER_MARGIN = 2;
 
     private final byte[] prevBuf;
     private final float[] dxs = new float[MAX_BLOCKS];
@@ -186,7 +192,10 @@ public class MotionTracker {
     private final float[] rwS = new float[MAX_BLOCKS];
     private final float[] rr = new float[MAX_BLOCKS];
     private final float[] fitSim = new float[4];
+    private final float[] fitAff = new float[6];
+    private final float[] rwA = new float[MAX_BLOCKS];
     private final double[] normal = new double[4 * 5];
+    private final double[] normalAff = new double[6 * 7];
 
     private boolean hasPrev;
     private float cropFx = 1f;
@@ -213,12 +222,16 @@ public class MotionTracker {
     private float lastTh;
     private float lastSc;
     private boolean hasLastMotion;
+    private int failStreak;
+    private float stepVelS;
+    private float stepVelT;
+    private float stepVelA;
 
     /** Diagnostics of the last processed frame (GL thread only). */
     int lastBlocks;
     int lastInliers;
     float lastSad;
-    /** Frames that failed matching/fit and eased out, since reset. */
+    /** Frames that failed matching/fit, since reset. */
     int failCount;
 
     public MotionTracker() {
@@ -229,13 +242,13 @@ public class MotionTracker {
         if (portrait) {
             W = PORTRAIT_W;
             H = PORTRAIT_H;
-            gridX = grid(24, 44, 4); // 24..156, symmetric about 90
-            gridY = grid(28, 44, 7); // 28..292, symmetric about 160
+            gridX = new int[]{29, 70, 110, 151}; // symmetric about 90, 29 px rim
+            gridY = new int[]{29, 72, 116, 160, 204, 248, 291}; // symmetric about 160, 29 px rim
         } else {
             W = LANDSCAPE_W;
             H = LANDSCAPE_H;
-            gridX = grid(28, 44, 7); // 28..292, symmetric about 160
-            gridY = grid(30, 40, 4); // 30..150, symmetric about 90
+            gridX = new int[]{29, 72, 116, 160, 204, 248, 291}; // symmetric about 160, 29 px rim
+            gridY = new int[]{29, 70, 110, 151}; // symmetric about 90
         }
         prevBuf = new byte[W * H];
     }
@@ -263,7 +276,25 @@ public class MotionTracker {
         lastNanos = 0L;
         lastTx = lastTy = lastTh = lastSc = 0f;
         hasLastMotion = false;
+        failStreak = 0;
+        stepVelS = stepVelT = stepVelA = 0f;
         motion[0] = motion[1] = motion[2] = 0f;
+    }
+
+    /**
+     * Drops the previous frame template and timestamp but keeps the filter
+     * path, velocity and current compensation. Used for a live source
+     * handoff (preview -> encoder or a replacement proxy) so stabilization
+     * continues without a jump while matching starts fresh on the new stream.
+     */
+    public synchronized void resetTemplate() {
+        hasPrev = false;
+        lastNanos = 0L;
+        lastTx = lastTy = lastTh = lastSc = 0f;
+        hasLastMotion = false;
+        lastBlocks = 0;
+        lastInliers = 0;
+        lastSad = 0f;
     }
 
     /**
@@ -297,6 +328,8 @@ public class MotionTracker {
             velX = 0f;
             velY = 0f;
             hasLastMotion = false;
+            failStreak = 0;
+            stepVelS = stepVelT = stepVelA = 0f;
             return fadeOut();
         }
         cropFx = cropX;
@@ -330,10 +363,10 @@ public class MotionTracker {
         lastBlocks = count;
         lastInliers = 0;
         lastSad = 0f;
-        if (count < 8) { failCount++; return hold(); }
+        if (count < 8) { failCount++; return failStep(dt); }
 
         for (int i = 0; i < count; i++) rw[i] = 1f;
-        if (!fit(count, false, fit)) { failCount++; return hold(); }
+        if (!fit(count, false, fit)) { failCount++; return failStep(dt); }
         for (int pass = 0; pass < HUBER_PASSES; pass++) {
             for (int i = 0; i < count; i++) {
                 float ex = dxs[i] - (fit[0] - fit[2] * rys[i]);
@@ -377,13 +410,14 @@ public class MotionTracker {
         float th = fit[2];
         float sc = 0f;
         boolean useSim = false;
+        int inlS = inlR;
         if (simOk && Math.abs(fitSim[3]) >= SIM_MIN_SCALE) {
             float magS = Math.max(magR, Math.max(160f * Math.abs(fitSim[3]),
                     Math.max(Math.abs(fitSim[0]),
                             Math.max(Math.abs(fitSim[1]), 160f * Math.abs(fitSim[2])))));
             float limS = inlierLimit(magS);
             float limS2 = limS * limS;
-            int inlS = 0;
+            inlS = 0;
             for (int i = 0; i < count; i++) {
                 if (res2(i, fitSim[0], fitSim[1], fitSim[2], fitSim[3]) < limS2) inlS++;
             }
@@ -396,11 +430,48 @@ public class MotionTracker {
                 limit2 = limS2;
             }
         }
+        // Affine Huber IRLS (dx = tx + a*rx + b*ry, dy = ty + c*rx + d*ry):
+        // rolling shutter makes each row lag differently, which a rigid or
+        // similarity fit turns into biased rotation and lost inliers. The
+        // affine nuisance absorbs shear/scale while rotation is read from
+        // the x-dependent dy term, which planar row shear cannot contaminate.
+        for (int i = 0; i < count; i++) rwA[i] = 1f;
+        boolean affOk = fitAffine(count, false, fitAff);
+        for (int pass = 0; affOk && pass < HUBER_PASSES; pass++) {
+            for (int i = 0; i < count; i++) {
+                float r = (float) Math.sqrt(res2Aff(i, fitAff));
+                rwA[i] = r > HUBER_PX ? Math.max(HUBER_FLOOR, HUBER_PX / r) : 1f;
+            }
+            if (!fitAffine(count, false, fitAff)) { affOk = false; }
+        }
         int inl = 0;
         float inlSad = 0f;
         float inlW = 0f;
+        boolean useAff = false;
+        if (affOk && Math.abs(fitAff[2]) < 0.12f && Math.abs(fitAff[5]) < 0.12f
+                && Math.abs(fitAff[3]) < 0.20f && Math.abs(fitAff[4]) < 0.25f) {
+            float magA = Math.max(magR, Math.max(Math.abs(fitAff[0]),
+                    Math.max(Math.abs(fitAff[1]), Math.max(160f * Math.abs(fitAff[4]),
+                            70f * Math.abs(fitAff[3])))));
+            float limA = inlierLimit(magA);
+            float limA2 = limA * limA;
+            int inlA = 0;
+            for (int i = 0; i < count; i++) {
+                if (res2Aff(i, fitAff) < limA2) inlA++;
+            }
+            int baseInl = useSim ? inlS : inlR;
+            if (inlA >= baseInl + AFFINE_INLIER_MARGIN) {
+                useAff = true;
+                useSim = false;
+                tx = fitAff[0];
+                ty = fitAff[1];
+                th = fitAff[4];
+                sc = (fitAff[2] + fitAff[5]) * 0.5f;
+                limit2 = limA2;
+            }
+        }
         for (int i = 0; i < count; i++) {
-            boolean ok = res2(i, tx, ty, th, sc) < limit2;
+            boolean ok = useAff ? (res2Aff(i, fitAff) < limit2) : (res2(i, tx, ty, th, sc) < limit2);
             inlier[i] = ok;
             if (ok) {
                 inl++;
@@ -410,20 +481,27 @@ public class MotionTracker {
         }
         lastInliers = inl;
         lastSad = inlW > 0f ? inlSad / inlW : 0f;
-        if (inl < 8 || inl < count * MIN_INLIER_FRACTION) { failCount++; return hold(); }
+        if (inl < 8 || inl < count * MIN_INLIER_FRACTION) { failCount++; return failStep(dt); }
         if (inl < count) {
             // Final fit is plain LS on the inliers: after trimming there is
             // no Huber bias left to compensate for.
-            if (useSim) {
+            if (useAff) {
+                for (int i = 0; i < count; i++) rwA[i] = 1f;
+                if (!fitAffine(count, true, fitAff)) { failCount++; return failStep(dt); }
+                tx = fitAff[0];
+                ty = fitAff[1];
+                th = fitAff[4];
+                sc = (fitAff[2] + fitAff[5]) * 0.5f;
+            } else if (useSim) {
                 for (int i = 0; i < count; i++) rwS[i] = 1f;
-                if (!fitSim(count, true, fitSim)) { failCount++; return hold(); }
+                if (!fitSim(count, true, fitSim)) { failCount++; return failStep(dt); }
                 tx = fitSim[0];
                 ty = fitSim[1];
                 th = fitSim[2];
                 sc = fitSim[3];
             } else {
                 for (int i = 0; i < count; i++) rw[i] = 1f;
-                if (!fit(count, true, fit)) { failCount++; return hold(); }
+                if (!fit(count, true, fit)) { failCount++; return failStep(dt); }
                 tx = fit[0];
                 ty = fit[1];
                 th = fit[2];
@@ -433,7 +511,8 @@ public class MotionTracker {
             inlW = 0f;
             for (int i = 0; i < count; i++) {
                 if (!inlier[i]) continue;
-                if (res2(i, tx, ty, th, sc) >= limit2) {
+                boolean ok = useAff ? (res2Aff(i, fitAff) < limit2) : (res2(i, tx, ty, th, sc) < limit2);
+                if (!ok) {
                     inlier[i] = false;
                     continue;
                 }
@@ -443,9 +522,9 @@ public class MotionTracker {
             }
             lastInliers = inl;
             lastSad = inlW > 0f ? inlSad / inlW : 0f;
-            if (inl < 8) { failCount++; return hold(); }
+            if (inl < 8) { failCount++; return failStep(dt); }
         }
-        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) { failCount++; return hold(); }
+        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) { failCount++; return failStep(dt); }
 
         // Remember the accepted rigid/similarity motion for the next frame's
         // search ordering (prediction only; it does not alter the fit).
@@ -462,6 +541,14 @@ public class MotionTracker {
         posY += dT;
         posA += dAng;
 
+        failStreak = 0;
+        stepVelS += 0.5f * (dS / dt - stepVelS);
+        stepVelT += 0.5f * (dT / dt - stepVelT);
+        stepVelA += 0.5f * (dAng / dt - stepVelA);
+        return advance(dt);
+    }
+
+    private float[] advance(float dt) {
         // The cutoff follows the speed of the smoothed path (real panning),
         // not the frame-to-frame speed, so hand shake does not widen the
         // pass band it is meant to remove.
@@ -501,6 +588,24 @@ public class MotionTracker {
         float panNow = (float) Math.hypot(smoothX - prevSmoothX, smoothY - prevSmoothY) / dt;
         panSpeed += 0.08f * (panNow - panSpeed);
         return output();
+    }
+
+    /**
+     * Match/fit failure: briefly coast the last accepted velocity (two frames,
+     * halved then zero) so a single dropped frame does not visibly freeze
+     * compensation mid-shake; longer failures still hold the current
+     * compensation to avoid drifting away from the real camera path.
+     */
+    private float[] failStep(float dt) {
+        failStreak++;
+        if (failStreak <= COAST_FRAMES) {
+            float decay = failStreak == 1 ? 1f : COAST_DECAY;
+            posX += clamp(stepVelS * dt * decay, MAX_STEP_SHIFT);
+            posY += clamp(stepVelT * dt * decay, MAX_STEP_SHIFT);
+            posA += clamp(stepVelA * dt * decay, MAX_STEP_ROT);
+            return advance(dt);
+        }
+        return hold();
     }
 
     private float[] output() {
@@ -647,6 +752,71 @@ public class MotionTracker {
         return true;
     }
 
+    private float res2Aff(int i, float[] f) {
+        float ex = dxs[i] - (f[0] + f[2] * rxs[i] + f[3] * rys[i]);
+        float ey = dys[i] - (f[1] + f[4] * rxs[i] + f[5] * rys[i]);
+        return ex * ex + ey * ey;
+    }
+
+    /** Weighted affine fit: dx = tx + a*rx + b*ry, dy = ty + c*rx + d*ry.
+     *  Output order: [tx, ty, a, b, c, d]. Weight is weights[i] * rwA[i]. */
+    private boolean fitAffine(int count, boolean useInliers, float[] out) {
+        double[] nm = normalAff;
+        java.util.Arrays.fill(nm, 0.0);
+        double[] row = new double[6];
+        for (int i = 0; i < count; i++) {
+            if (useInliers && !inlier[i]) continue;
+            double w = weights[i] * rwA[i];
+            if (w == 0.0) continue;
+            double rx = rxs[i], ry = rys[i];
+            java.util.Arrays.fill(row, 0.0);
+            row[0] = 1.0; row[2] = rx; row[3] = ry;
+            for (int a = 0; a < 6; a++) {
+                double ra = row[a];
+                if (ra == 0.0) continue;
+                double wra = w * ra;
+                int base = a * 7;
+                for (int b = 0; b < 6; b++) nm[base + b] += wra * row[b];
+                nm[base + 6] += wra * dxs[i];
+            }
+            java.util.Arrays.fill(row, 0.0);
+            row[1] = 1.0; row[4] = rx; row[5] = ry;
+            for (int a = 0; a < 6; a++) {
+                double ra = row[a];
+                if (ra == 0.0) continue;
+                double wra = w * ra;
+                int base = a * 7;
+                for (int b = 0; b < 6; b++) nm[base + b] += wra * row[b];
+                nm[base + 6] += wra * dys[i];
+            }
+        }
+        if (nm[0] < 1e-6) return false;
+        for (int c = 0; c < 6; c++) {
+            int piv = c;
+            for (int r = c + 1; r < 6; r++) {
+                if (Math.abs(nm[r * 7 + c]) > Math.abs(nm[piv * 7 + c])) piv = r;
+            }
+            if (Math.abs(nm[piv * 7 + c]) < 1e-9) return false;
+            if (piv != c) {
+                for (int k = c; k < 7; k++) {
+                    double tmp = nm[c * 7 + k];
+                    nm[c * 7 + k] = nm[piv * 7 + k];
+                    nm[piv * 7 + k] = tmp;
+                }
+            }
+            double diag = nm[c * 7 + c];
+            for (int k = c; k < 7; k++) nm[c * 7 + k] /= diag;
+            for (int r = 0; r < 6; r++) {
+                if (r == c) continue;
+                double f = nm[r * 7 + c];
+                if (f == 0.0) continue;
+                for (int k = c; k < 7; k++) nm[r * 7 + k] -= f * nm[c * 7 + k];
+            }
+        }
+        for (int i = 0; i < 6; i++) out[i] = (float) nm[i * 7 + 6];
+        return true;
+    }
+
     /**
      * Mean brightness difference (curr - prev) sampled on a coarse lattice.
      * Adding this to (prev - curr) before taking abs() removes global
@@ -683,38 +853,36 @@ public class MotionTracker {
         // never win.
         int first = sadCoarse(prevImg, currImg, ox, oy, ox + predDx, oy + predDy,
                 Integer.MAX_VALUE, bias);
-        if (first < bestSad) {
-            bestSad = first;
-            bestDx = predDx;
-            bestDy = predDy;
-        }
+        if (first < bestSad) { bestSad = first; bestDx = predDx; bestDy = predDy; }
+        int secondSad = Integer.MAX_VALUE, secondDx = 0, secondDy = 0;
         for (int k = 0; k < COARSE_DX.length; k++) {
-            int dx = COARSE_DX[k];
-            int dy = COARSE_DY[k];
+            int dx = COARSE_DX[k], dy = COARSE_DY[k];
             if (dx == predDx && dy == predDy) continue;
-            int sad = sadCoarse(prevImg, currImg, ox, oy, ox + dx, oy + dy, bestSad, bias);
+            int sad = sadCoarse(prevImg, currImg, ox, oy, ox + dx, oy + dy, secondSad, bias);
             if (sad < bestSad) {
-                bestSad = sad;
-                bestDx = dx;
-                bestDy = dy;
+                if (Math.abs(dx - bestDx) >= 4 || Math.abs(dy - bestDy) >= 4) {
+                    secondSad = bestSad; secondDx = bestDx; secondDy = bestDy;
+                }
+                bestSad = sad; bestDx = dx; bestDy = dy;
+            } else if (sad < secondSad && (Math.abs(dx - bestDx) >= 4 || Math.abs(dy - bestDy) >= 4)) {
+                secondSad = sad; secondDx = dx; secondDy = dy;
             }
         }
         if (bestSad == Integer.MAX_VALUE) return null;
-
         int fullBest = Integer.MAX_VALUE;
-        int fx = bestDx;
-        int fy = bestDy;
-        // Centre-out order makes the full 5x5 refinement exact while letting
-        // the early-exit bound reject distant offsets after a few pixels.
+        int fx = bestDx, fy = bestDy;
+        int best1Full = Integer.MAX_VALUE, fx1 = bestDx, fy1 = bestDy;
         for (int k = 0; k < REFINE_DX.length; k++) {
-            int dx = REFINE_DX[k];
-            int dy = REFINE_DY[k];
-            int sad = sadFull(prevImg, currImg, ox, oy, ox + bestDx + dx, oy + bestDy + dy,
-                    fullBest, bias);
-            if (sad < fullBest) {
-                fullBest = sad;
-                fx = bestDx + dx;
-                fy = bestDy + dy;
+            int dx = REFINE_DX[k], dy = REFINE_DY[k];
+            int sad = sadFull(prevImg, currImg, ox, oy, ox + bestDx + dx, oy + bestDy + dy, best1Full, bias);
+            if (sad < best1Full) { best1Full = sad; fx1 = bestDx + dx; fy1 = bestDy + dy; }
+        }
+        fullBest = best1Full; fx = fx1; fy = fy1;
+        if (secondSad < Integer.MAX_VALUE) {
+            for (int k = 0; k < REFINE_DX.length; k++) {
+                int dx = REFINE_DX[k], dy = REFINE_DY[k];
+                int sad = sadFull(prevImg, currImg, ox, oy, ox + secondDx + dx, oy + secondDy + dy, fullBest, bias);
+                if (sad < fullBest) { fullBest = sad; fx = secondDx + dx; fy = secondDy + dy; }
             }
         }
         if (fullBest == Integer.MAX_VALUE) return null;
@@ -753,10 +921,10 @@ public class MotionTracker {
     private int sadCoarse(byte[] prevImg, byte[] currImg,
                           int prevX, int prevY, int currX, int currY, int limit, int bias) {
         int sum = 0;
-        for (int y = 1; y < BLOCK; y += 4) {
+        for (int y = 0; y < BLOCK; y += 2) {
             int prevRow = (prevY + y) * W + prevX;
             int currRow = (currY + y) * W + currX;
-            for (int x = 1; x < BLOCK; x += 4) {
+            for (int x = 0; x < BLOCK; x += 2) {
                 int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff) + bias;
                 d = d < 0 ? -d : d;
                 sum += d;

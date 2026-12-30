@@ -73,7 +73,6 @@ public class GlProxyRenderer {
         public float aspect = 1f;
         public boolean landscape = true;
         public boolean mismatchLogged;
-        public float zoomInv = ZOOM_BASE;
         /** System.nanoTime of the last render call for this proxy. */
         long lastRenderNanos;
         /** Retry accounting for EGL surface attach failures. */
@@ -107,18 +106,19 @@ public class GlProxyRenderer {
     /** Hard lower bound for zoomInv (1/1.25). */
     private static final float ZOOM_MIN = 0.80f;
     /**
-     * Zoom-in is eased at 3/s (0.3.6): MotoCam feedback on 0.3.5 said the
-     * immediate jump read as aggressive zooms, so the follower now closes
-     * 63% of the gap in ~0.33 s instead of snapping on the frame that needs
-     * it. While the zoom has not reached its target yet, coverageFit()
-     * scales the compensation back just enough to stay inside the buffer
-     * (allowed overshoot COVERAGE_EPS) instead of clamping a hard border.
-     * Zoom-out is the 0.3.0 follower: 4% of the gap per frame at 30 fps,
-     * expressed per second so it holds at any frame rate:
-     * -ln(0.96) * 30 = 1.2246/s.
+     * 0.4.2 zoom policy (hold05_12): the tightest required crop is held for
+     * 0.5 s and then released at 0.25/s (clamped to the current request), while
+     * the rendered zoom follows at 12/s inward and 4%/frame outward (at 30 fps:
+     * -ln(0.96) * 30 = 1.2246/s). Previously target zoom moved with every shake
+     * frame at 3/s, causing repeated zoom reversals and coverageFit() trims on
+     * 11-22% of frames; the hold removed most of that crop pumping. While the
+     * follower is still closing, coverageFit() trims the applied shift/rotation
+     * just enough to stay inside the buffer (allowed overshoot COVERAGE_EPS).
      */
-    private static final float ZOOM_IN_RATE = 3.0f;
+    private static final float ZOOM_IN_RATE = 12.0f;
     private static final float ZOOM_OUT_RATE = 1.2246f;
+    private static final float ZOOM_RELEASE_RATE = 0.25f;
+    private static final long ZOOM_HOLD_NANOS = 500_000_000L;
     /**
      * Buffer fraction of coverage allowed to overshoot while the eased
      * zoom catches up (bisection tolerance). 0.004 = up to ~5 px of clamped
@@ -212,6 +212,10 @@ public class GlProxyRenderer {
         float t;
         float rot;
         float aspect = 1f;
+        float zoom = ZOOM_BASE;
+        float zoomEnv = ZOOM_BASE;
+        long zoomHoldStart;
+        long lastZoomNanos;
         /** System.nanoTime of the last rendered frame, 0 if none. */
         long lastFrameNanos;
         int logCounter;
@@ -236,6 +240,10 @@ public class GlProxyRenderer {
             s = 0f;
             t = 0f;
             rot = 0f;
+            zoom = ZOOM_BASE;
+            zoomEnv = ZOOM_BASE;
+            zoomHoldStart = 0L;
+            lastZoomNanos = 0L;
             lastFrameNanos = 0L;
             lastFailSeen = 0;
             glNanosSum = 0L;
@@ -244,6 +252,41 @@ public class GlProxyRenderer {
             matchNanosMax = 0L;
             windowStartNanos = 0L;
             perfFrames = 0;
+        }
+
+        /** Keeps filter path, compensation and zoom; restarts only the template. */
+        void handoff() {
+            tracker.resetTemplate();
+        }
+
+        /**
+         * hold05_12: tighten to the current coverage request immediately,
+         * hold the tightest request for 0.5 s, then release it at 0.25/s while
+         * clamping the envelope to the current request. The rendered zoom
+         * follows with nextZoom() (12/s in, 1.2246/s out).
+         */
+        void updateZoom(float target, long nowNanos) {
+            if (!(target > 0f)) target = ZOOM_BASE;
+            if (target > ZOOM_BASE) target = ZOOM_BASE;
+            if (target < ZOOM_MIN) target = ZOOM_MIN;
+            if (!(zoomEnv >= ZOOM_MIN) || zoomEnv > ZOOM_BASE) zoomEnv = ZOOM_BASE;
+            long dtNs = lastZoomNanos == 0L ? 33_333_333L : nowNanos - lastZoomNanos;
+            if (dtNs < 0L) dtNs = 0L;
+            if (dtNs > 100_000_000L) dtNs = 100_000_000L;
+            float dtSec = dtNs / 1e9f;
+            lastZoomNanos = nowNanos;
+            if (target < zoomEnv) {
+                zoomEnv = target;
+                zoomHoldStart = nowNanos;
+            } else if (zoomEnv < ZOOM_BASE) {
+                if (nowNanos - zoomHoldStart >= ZOOM_HOLD_NANOS) {
+                    zoomEnv = Math.min(ZOOM_BASE, zoomEnv + ZOOM_RELEASE_RATE * dtSec);
+                }
+            } else {
+                zoomEnv = ZOOM_BASE;
+            }
+            if (zoomEnv > target) zoomEnv = target;
+            zoom = nextZoom(zoom, zoomEnv, dtSec);
         }
     }
 
@@ -443,8 +486,36 @@ public class GlProxyRenderer {
         }
     }
 
+    /**
+     * Clears state for a released source unless another live tracking
+     * candidate of the same orientation can take over. In that case keep the
+     * compensation and zoom; the next candidate performs a template-reset
+     * handoff instead of restarting stabilization from zero.
+     */
+    private void releaseFromState(TrackingState state, Proxy q, long now) {
+        if (state.source != q) return;
+        state.source = null;
+        if (hasLiveTrackingCandidate(state, q, now)) {
+            log("preserving " + state.name + " tracking state across proxy handoff");
+        } else {
+            state.clear();
+        }
+    }
+
+    private boolean hasLiveTrackingCandidate(TrackingState state, Proxy except, long now) {
+        for (Proxy o : proxies) {
+            if (o == except || o.released || o.failed || !o.trackingCandidate) continue;
+            if ((o.landscape ? landscapeState : portraitState) != state) continue;
+            if (o.target == null || !o.target.isValid()) continue;
+            if (o.lastRenderNanos != 0L && now - o.lastRenderNanos > SOURCE_IDLE_NANOS) continue;
+            return true;
+        }
+        return false;
+    }
+
     private void releaseProxy(Proxy q) {
         if (q == null || q.released) return;
+        long now = System.nanoTime();
         q.released = true;
         SurfaceTexture pst = q.surfaceTexture;
         Surface ps = q.surface;
@@ -460,20 +531,8 @@ public class GlProxyRenderer {
             }
         }
         if (pst != null) INTERNAL_TEXTURES.remove(pst);
-        if (landscapeState.source == q) {
-            landscapeState.source = null;
-            landscapeState.known = false;
-            landscapeState.s = 0f;
-            landscapeState.t = 0f;
-            landscapeState.rot = 0f;
-        }
-        if (portraitState.source == q) {
-            portraitState.source = null;
-            portraitState.known = false;
-            portraitState.s = 0f;
-            portraitState.t = 0f;
-            portraitState.rot = 0f;
-        }
+        releaseFromState(landscapeState, q, now);
+        releaseFromState(portraitState, q, now);
         q.isSource = false;
         try {
             if (display != null && dummySurface != null && context != null) {
@@ -507,7 +566,6 @@ public class GlProxyRenderer {
         SurfaceTexture pst = p.surfaceTexture;
         if (pst == null) return;
         long now = System.nanoTime();
-        long prevRender = p.lastRenderNanos;
         try {
             pst.updateTexImage();
             // Camera sensor timestamp of this frame (System.nanoTime timebase).
@@ -597,20 +655,32 @@ public class GlProxyRenderer {
             }
 
             TrackingState ts = p.landscape ? landscapeState : portraitState;
-            boolean idle = ts.source == null || ts.source.failed
+            boolean sourceLive = ts.source != null && !ts.source.failed && !ts.source.released
+                    && ts.lastFrameNanos != 0L
+                    && now - ts.lastFrameNanos <= SOURCE_IDLE_NANOS;
+            boolean idle = ts.source == null || ts.source.failed || ts.source.released
                     || (ts.lastFrameNanos != 0L && now - ts.lastFrameNanos > SOURCE_IDLE_NANOS);
-            if (p.trackingCandidate && ts.source != p && idle) {
+            // The encoder stream is preferred once it is live: it is the exact
+            // output that is recorded, so preview-only tracking cannot leave the
+            // encoded file with different stabilization than the preview.
+            boolean encoderTakeover = p.trackingCandidate && p.isEncoder
+                    && ts.source != p && sourceLive && !ts.source.isEncoder;
+            if (p.trackingCandidate && ts.source != p && (idle || encoderTakeover)) {
+                boolean preserve = (ts.source != null && !ts.source.failed && !ts.source.released)
+                        || (ts.lastFrameNanos != 0L && now - ts.lastFrameNanos <= SOURCE_IDLE_NANOS);
                 if (ts.source != null) ts.source.isSource = false;
                 ts.source = p;
                 p.isSource = true;
-                ts.clear();
-                log("tracking source (" + ts.name + "): buffer " + p.bufW + "x" + p.bufH);
+                if (preserve) ts.handoff(); else ts.clear();
+                log("tracking source (" + ts.name + "): " + (preserve ? "handoff" : "fresh")
+                        + " buffer " + p.bufW + "x" + p.bufH + " encoder=" + p.isEncoder);
             }
-            if (p.isSource && ts.source == p) {
+            boolean isSourceFrame = p.isSource && ts.source == p;
+            if (isSourceFrame) {
                 trackFrame(p, ts, now, frameStamp);
             } else if (idle && ts.known) {
                 // The stream that fed this orientation class went silent; do
-                // not keep a frozen offset/zoom on a stream that is still live.
+                // not keep a frozen offset on a stream that is still live.
                 ts.known = false;
                 ts.s = 0f;
                 ts.t = 0f;
@@ -629,15 +699,17 @@ public class GlProxyRenderer {
                 useRot = ts.rot * gain;
                 targetZoom = zoomTargetFor(useS, useT, useRot, aspect);
             }
-            float dtSec = prevRender == 0L ? 1f / 30f : (now - prevRender) / 1e9f;
-            p.zoomInv = nextZoom(p.zoomInv, targetZoom, dtSec);
-            // Both zoom directions are eased, so on the first frames of a
-            // new shake the crop is still shallower than the target. Scale
-            // the applied compensation back along the same ray (s, t, rot
-            // together, direction preserved) until the sampled region fits
-            // the current crop within COVERAGE_EPS; the zoom follower keeps
-            // closing and the trim returns to 1 as it arrives.
-            float fit = coverageFit(p.zoomInv, useS, useT, useRot, aspect, COVERAGE_EPS);
+            if (isSourceFrame) {
+                ts.updateZoom(targetZoom, now);
+            } else if (!ts.known) {
+                ts.updateZoom(ZOOM_BASE, now);
+            }
+            float zoomInv = ts.zoom;
+            // While the zoom follower is still closing, scale the applied
+            // compensation back along the same ray (s, t, rot together,
+            // direction preserved) until the sampled region fits the current
+            // crop within COVERAGE_EPS; the trim returns to 1 as it arrives.
+            float fit = coverageFit(zoomInv, useS, useT, useRot, aspect, COVERAGE_EPS);
             useS *= fit;
             useT *= fit;
             useRot *= fit;
@@ -651,7 +723,7 @@ public class GlProxyRenderer {
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
             GLES20.glUniform1i(uniformSampler, 0);
             GLES20.glUniformMatrix4fv(uniformTexMatrix, 1, false, p.matrix, 0);
-            GLES20.glUniform1f(uniformZoomInv, p.zoomInv);
+            GLES20.glUniform1f(uniformZoomInv, zoomInv);
             GLES20.glUniform2f(uniformShift, useS, useT);
             GLES20.glUniform1f(uniformRot, useRot);
             GLES20.glUniform1f(uniformAspect, aspect);

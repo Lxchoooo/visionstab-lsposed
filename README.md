@@ -402,6 +402,79 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     CI and a fresh recording after install (the new PTS path cannot be
     exercised without the camera UI).
 
+- [x] Phase 2.2.2 (0.4.2):
+  - **Wider, smarter block search eliminates textured failure bursts.**
+    Replaying the 0.4.1 clip (`new1229`, 450 frames) showed failed matches at
+    frames 296-310 (9 + 5 consecutive) even though those frames had good
+    texture/brightness (gradient ~52-62 vs normal 25-60), so the 12 px search
+    window was too small for the pan. `SEARCH=18` (5.6 % of frame width per
+    frame), coarse sampling every 2 px and full-resolution refinement of the
+    **two best separated coarse peaks** remove those bursts: `new1229` goes
+    from 19/450 failures (4.2 %) to 0/450. `raw1219` keeps 27/936 failures
+    (2.9 %) in genuinely low-texture frames; `raw1218` 4 -> 1 and `raw1217` 0.
+    Block grids keep a 29 px rim (`HALF+SEARCH+REFINE+1`), including the
+    portrait grid (was 24 px); all grids remain symmetric about the centre.
+    Synthetic ground-truth benchmark (same 250-frame sequences):
+    `fastpan_s0` fails 15 -> 3, residual jitter reduction 24.0 -> 31.8 % and
+    rotation reduction 36.3 -> 56.8 %; `fastpan_s6` fails 26 -> 6, 20.4 ->
+    33.7 % / 6.3 -> 29.9 %; `shake_s0` fails 16 -> 0, 38.3 -> 57.5 % /
+    17.1 -> 52.6 %; `stress_sharp` 12 -> 1; `stress_blur` 12 -> 3. Replay
+    tracker cost is ~4-5 ms/frame in the local JVM (0.4.1 ~2 ms), within the
+    33 ms camera budget on the test device.
+  - **Affine nuisance fit absorbs rolling-shutter shear (jello).** The
+    rotation-aware rigid/similarity fit turns row-dependent rolling-shutter
+    displacement during fast pans into biased rotation. A weighted affine
+    fit (`dx = tx + a*rx + b*ry`, `dy = ty + c*rx + d*ry`) is now run with
+    Huber IRLS and selected only when it explains at least two more inliers
+    than the rigid/similarity fit; rotation is read from the x-dependent
+    `c` term, which row shear cannot fake, and the scale/shear terms remain
+    nuisance parameters (never sent to the renderer). Bounds are tightened
+    (scale < 0.12, shear < 0.20/0.25) with similarity/rigid fallback. On
+    synthetic tests affine improves skew-0.6 rotation reduction (e.g.
+    `fastpan_s6` 29.9 %, `shake_s6` 17.2 %) without hurting skew-0 scenes;
+    it is selected on nearly all frames and changes rotation ~0.004 rad
+    mean. **Per-row shader rolling-shutter correction was investigated and
+    rejected:** without a measured sensor readout time / gyro it would risk
+    over-correcting and cannot be verified on this device; the affine fit
+    reduces the rotation bias without synthesising unobserved rows.
+    Hardware EIS advertised by the camera HAL is left passive (the phone has
+    no gyroscope, and the HAL advertises no usable EIS stream).
+  - **Bounded failure coasting while tracking is lost.** On the first two
+    failed frames the virtual camera now coasts the last accepted velocity
+    (decay 1 then 0.5, clamped) before falling back to the 0.4.1 hold.
+    Longer bursts still hold; measured synthetic and replay residuals
+    improve slightly (e.g. `fastpan_s0` 30.4 -> 31.8 %, `fastpan_s6`
+    31.4 -> 33.7 %) with no extra failures.
+  - **Zoom hold envelope (`hold05_12`) stops crop pumping.** The old 3/s
+    zoom-in follower chased every shake frame, causing repeated zoom
+    reversals and coverage trims on 12-22 % of frames. The zoom request now
+    has a peak-hold envelope: tighten immediately, hold the tightest request
+    for 0.5 s, then release at 0.25/s clamped to the current request; the
+    rendered zoom follows at 12/s inward and 1.2246/s outward with
+    `coverageFit()` still protecting every frame. Local policy simulation
+    with the new tracker across six clips: coverage trim frames
+    `new1229` 15.8 -> 1.6 %, `raw1219` 12.0 -> 2.7 %, `raw1218` 22.4 ->
+    7.1 %, `raw1217` 13.5 -> 2.6 %, `smoothcam` 16.9 -> 3.1 %, `out1229`
+    17.5 -> 3.1 %; zoom reversals roughly 28 -> 16 on `new1229`, with mean
+    zoom ~0.86-0.90.
+  - **Seamless preview/encoder handoff.** The device LSPosed log confirmed
+    the 1280x720 preview claimed the tracking source first and the
+    1920x1080 encoder never took over while preview was live. The encoder
+    stream is now preferred as soon as it is live; a live handoff preserves
+    the filter path, current compensation and zoom state, and resets only
+    the template timestamp. Releasing a source proxy preserves state when
+    another live tracking candidate of the same orientation exists
+    (otherwise it clears). This removes the stabilization jump/reset when
+    recording starts or when preview/encoder proxies swap.
+  - Verification: all Java sources compile with `javac` (Android API 34 +
+    Xposed API 82; only the pre-existing `MainActivity` deprecation
+    warnings). Local `Probe` passes all 5 landscape/portrait sequences and
+    zoom/coverage checks (0 failed frames, 71-82 % jitter reduction).
+    Zoom-envelope reflection test passes hold/clamp checks. Known limits
+    unchanged: Camera1 recording is preview-only, HDR/10-bit streams pass
+    through, low-texture motion can still defeat matching, and the affine
+    fit is not a substitute for per-row rolling-shutter correction.
+
 ## Install
 
 1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
