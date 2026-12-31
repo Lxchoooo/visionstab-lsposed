@@ -652,8 +652,20 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     residual within ~1.7 percentage points of baseline; rotation residuals
     were mostly unchanged. `new1444` is the already-stabilized output of the
     previous build, so its second-pass replay is not raw-motion evidence.
-    Live 0.4.7 camera verification on Vector-TS and a fresh horizontal
-    wrist-motion clip are still pending.
+  - **Device verification (Moto E7 Plus, Vector-TS 1.0 / API 102).**
+    Installed 0.4.7 (versionCode 20); Vector loads `MainHook` through
+    `VectorModuleManager` (new module path, no legacy bridge). Logcat shows
+    `api=102 framework=Vector 1.0` in Moto camera, WhatsApp and Instagram
+    with all hook groups installed. Moto camera created proxies for its
+    1280x720 preview and 1920x1080 encoder; `comp[landscape]` logs report
+    `zoom=0.8 gain=1.0`, `tex=`, `glUs` ~5-6 ms and `mtUs` ~5.6 ms. The UI
+    reports `Servicio Xposed conectado: Vector 1.0 (API 102)`. Toggling the
+    switch off made a restarted camera log `disabled in module settings,
+    passing new surfaces through`, confirming remote preferences round-trip
+    through `XposedService`; the switch was restored to enabled.
+    Modern API logs appear in logcat with tags `VisionStab` / `VisionStab/GL`
+    (the Vector module log file may only show framework loader lines).
+    A fresh horizontal wrist-motion clip is still pending.
 
 ## Install
 
@@ -692,8 +704,9 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
 4. Open VisionStab and verify the status shows the Xposed service connected
    (`XposedService`); if it shows local fallback, the framework did not
    deliver the service binder and hook settings remain at defaults
-   (enabled, 100%). Logs: LSPosed/Vector module logs (tag `VisionStab`),
-   plus `adb logcat | grep VisionStab` as fallback.
+   (enabled, 100%). Logs: modern API modules log to logcat with tags
+   `VisionStab` and `VisionStab/GL` (`adb logcat -s VisionStab
+   VisionStab/GL`); the framework module log file may only show loader lines.
 
 > Warning: hooks modify WhatsApp/TikTok/Instagram in-memory. Use a test
 > account first if you scope those apps; anti-abuse detection may react.
