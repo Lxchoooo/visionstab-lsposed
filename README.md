@@ -667,12 +667,28 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     (the Vector module log file may only show framework loader lines).
     A fresh horizontal wrist-motion clip is still pending.
 
+- [x] Phase 2.2.8 (0.4.8):
+  - **libxposed API 102 migration.** `MainHook` and helpers compile against
+    `io.github.libxposed:api:102.0.0` and the app uses
+    `io.github.libxposed:service:102.0.0`; `module.prop` declares
+    `minApiVersion=102` and `targetApiVersion=102`. API 102 adds optional
+    hot-reload and scope service APIs; this module does not opt into hot
+    reload and keeps the existing `XposedService` remote-preferences flow.
+  - **Build toolchain.** API 102 artifacts require `minCompileSdk 37`, so
+    `compileSdk 37`, `buildToolsVersion "37.0.0"`, AGP 9.5.3 and Gradle
+    9.6.0; `targetSdk` stays 34 and `minSdk` 28. Version 0.4.8
+    (versionCode 21).
+  - Verification: full module Java sources compile with `javac` against
+    Android API 34 + libxposed API 102.0.0 + service 102.0.0 + interface
+    102.0.0. CI APK build and device verification on Vector-TS come next.
+
 ## Install
 
 1. Install a modern libxposed-compatible framework (recent LSPosed,
    Vector-TS `zygisk_vector`, or another framework implementing libxposed
-   API 101 and the `XposedService` provider). Legacy API 82-only frameworks
-   cannot load 0.4.7. The scripted path below is `/data/adb/lspd/cli`.
+   API 102 and the `XposedService` provider). Legacy API 82-only and API 101
+   frameworks cannot load 0.4.8; 0.4.7 remains the API 101 build. The
+   scripted path below is `/data/adb/lspd/cli`.
 2. Build `app-debug.apk` (GitHub Actions workflow `build.yml` produces it
    as an artifact) and install it.
 3. Enable VisionStab. Scope:
@@ -714,6 +730,6 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
 
 ## Build
 
-Requires JDK 17, Android SDK 36 (platform and build-tools 36.0.0),
-AGP 8.10.1 and Gradle 8.11.1. `gradle assembleDebug` (or use the GitHub
-Actions workflow, which builds the debug APK).
+Requires JDK 17, Android SDK 37 (`platforms;android-37.0` and build-tools
+37.0.0), AGP 9.5.3 and Gradle 9.6.0. `gradle assembleDebug` (or use the
+GitHub Actions workflow, which builds the debug APK).

@@ -8,7 +8,7 @@ import java.lang.reflect.Modifier;
 import io.github.libxposed.api.XposedInterface;
 
 /**
- * Small adapter that gives libxposed API 101's interceptor chains the same
+ * Small adapter that gives libxposed API 102's interceptor chains the same
  * before/after callback shape the hooks in MainHook were written against.
  * Exceptions thrown by a callback are logged and never escape into the host
  * app, matching legacy XC_MethodHook behaviour.
