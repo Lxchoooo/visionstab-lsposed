@@ -680,7 +680,18 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     (versionCode 21).
   - Verification: full module Java sources compile with `javac` against
     Android API 34 + libxposed API 102.0.0 + service 102.0.0 + interface
-    102.0.0. CI APK build and device verification on Vector-TS come next.
+    102.0.0. CI run `53019401854` built the APK with `compileSdk 37`,
+    AGP 9.5.3 and Gradle 9.6.0. The installed 0.4.8 APK (versionCode 21)
+    contains `minApiVersion=102`, `targetApiVersion=102` and the `MainHook`
+    entry. On Vector-TS 1.0 (framework API 102), Moto camera services load
+    `MainHook` through `VectorModuleManager` and log
+    `api=102 framework=Vector 1.0`; preview and encoder proxies are created
+    and `comp[landscape]` logs report `zoom=0.8 gain=1.0` with normal
+    `glUs`/`mtUs`. The UI reports
+    `Servicio Xposed conectado: Vector 1.0 (3146) ... (API 102)`, and
+    toggling the switch off made a restarted camera log `disabled in module
+    settings, passing new surfaces through`; it was restored to enabled.
+    A fresh horizontal wrist-motion clip is still pending.
 
 ## Install
 
