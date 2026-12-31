@@ -1,5 +1,6 @@
 package com.visionstab.module;
 
+import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.ImageFormat;
 import android.graphics.PixelFormat;
@@ -14,12 +15,14 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaRecorder;
+import android.os.Build;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -30,12 +33,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XSharedPreferences;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.XposedModuleInterface;
+
 
 /**
  * VisionStab LSPosed module.
@@ -59,7 +59,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * released by apps are never kept alive by the module. Renderer-owned proxy
  * SurfaceTextures/Surfaces are excluded from size-tracking hooks.
  */
-public class MainHook implements IXposedHookLoadPackage {
+public class MainHook extends XposedModule {
 
     private static final String TAG = "VisionStab";
     static final String MODULE_PKG = "com.visionstab.module";
@@ -116,28 +116,71 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile Field sStDefaultWidth;
     private static volatile Field sStDefaultHeight;
 
+    private boolean hooksInstalled;
+
     @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
+    public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
+        ModuleLog.attach(this);
+        ModuleLog.log(TAG, "module loaded process=" + param.getProcessName()
+                + " api=" + getApiVersion()
+                + " framework=" + getFrameworkName() + " " + getFrameworkVersion()
+                + " props=0x" + Long.toHexString(getFrameworkProperties()));
+    }
+
+    @Override
+    public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
+        // API 29+: default classloader is ready before the app factory runs.
+        // On API 28 this callback is unavailable, so onPackageReady installs.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        ClassLoader cl;
+        try {
+            cl = param.getDefaultClassLoader();
+        } catch (Throwable t) {
+            log("default classloader unavailable: " + t);
+            return;
+        }
+        installForPackage(param.getPackageName(), cl, param.isFirstPackage());
+    }
+
+    @Override
+    public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
+        // Fallback for API 28 and for packages whose default classloader was
+        // unavailable earlier. On Q+ onPackageLoaded normally wins.
+        if (hooksInstalled) return;
+        ClassLoader cl;
+        try {
+            cl = param.getClassLoader();
+        } catch (Throwable t) {
+            log("package classloader unavailable: " + t);
+            return;
+        }
+        installForPackage(param.getPackageName(), cl, param.isFirstPackage());
+    }
+
+    private void installForPackage(String pkg, ClassLoader cl, boolean firstPackage) {
         // Universal: no package whitelist. LSPosed scope selection decides
         // which apps get injection; hooks only fire when camera APIs are
         // actually used. Skip system_server and ourselves.
-        if ("android".equals(lpparam.packageName)
-                || "com.visionstab.module".equals(lpparam.packageName)) {
-            return;
+        if ("android".equals(pkg) || MODULE_PKG.equals(pkg)) return;
+        synchronized (this) {
+            if (hooksInstalled) return;
+            hooksInstalled = true;
         }
-        currentPackage = lpparam.packageName;
-        appClassLoader = lpparam.classLoader;
-        log("loaded into " + lpparam.packageName);
+        currentPackage = pkg;
+        appClassLoader = cl;
+        log("loaded into " + pkg + " firstPackage=" + firstPackage);
+        installHooks(cl);
+    }
 
-        ClassLoader cl = lpparam.classLoader;
+    private void installHooks(ClassLoader cl) {
 
         // 1) CaptureRequest.Builder.addTarget / removeTarget
         try {
-            Class<?> builderCls = XposedHelpers.findClass(
+            Class<?> builderCls = XpHook.findClass(
                     "android.hardware.camera2.CaptureRequest$Builder", cl);
-            XC_MethodHook addHook = new XC_MethodHook() {
+            XpHook.Callback addHook = new XpHook.Callback() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                protected void beforeHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length > 0 && param.args[0] instanceof Surface) {
                         try {
                             param.args[0] = proxyFor((Surface) param.args[0], 0, 0);
@@ -147,9 +190,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             };
-            XC_MethodHook removeHook = new XC_MethodHook() {
+            XpHook.Callback removeHook = new XpHook.Callback() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                protected void beforeHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length > 0 && param.args[0] instanceof Surface) {
                         try {
                             param.args[0] = lookupProxyForRemove((Surface) param.args[0]);
@@ -159,8 +202,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             };
-            XposedBridge.hookAllMethods(builderCls, "addTarget", addHook);
-            XposedBridge.hookAllMethods(builderCls, "removeTarget", removeHook);
+            XpHook.hookAllMethods(this, builderCls, "addTarget", addHook);
+            XpHook.hookAllMethods(this, builderCls, "removeTarget", removeHook);
             log("builder hooks installed");
         } catch (Throwable t) {
             log("builder hook failed: " + t);
@@ -170,10 +213,10 @@ public class MainHook implements IXposedHookLoadPackage {
         // created with the same size. Renderer-owned proxy surfaces are
         // excluded so applySize does not feed back into these maps.
         try {
-            Class<?> stCls = XposedHelpers.findClass("android.graphics.SurfaceTexture", cl);
-            XposedBridge.hookAllMethods(stCls, "setDefaultBufferSize", new XC_MethodHook() {
+            Class<?> stCls = XpHook.findClass("android.graphics.SurfaceTexture", cl);
+            XpHook.hookAllMethods(this, stCls, "setDefaultBufferSize", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length < 2
                             || !(param.args[0] instanceof Integer)
                             || !(param.args[1] instanceof Integer)) return;
@@ -185,9 +228,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     recordSurfaceTextureSize(tex, w, h);
                 }
             });
-            XposedBridge.hookAllConstructors(Surface.class, new XC_MethodHook() {
+            XpHook.hookAllConstructors(this, Surface.class, new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length < 1 || !(param.args[0] instanceof SurfaceTexture)) return;
                     SurfaceTexture tex = (SurfaceTexture) param.args[0];
                     if (GlProxyRenderer.isInternalTexture(tex)) return;
@@ -212,10 +255,10 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 1a-bis) MediaRecorder sizes and encoder classification.
         try {
-            Class<?> recCls = XposedHelpers.findClass("android.media.MediaRecorder", cl);
-            XposedBridge.hookAllMethods(recCls, "setVideoSize", new XC_MethodHook() {
+            Class<?> recCls = XpHook.findClass("android.media.MediaRecorder", cl);
+            XpHook.hookAllMethods(this, recCls, "setVideoSize", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length >= 2
                             && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
                         recordRecorderSize(param.thisObject,
@@ -229,9 +272,9 @@ public class MainHook implements IXposedHookLoadPackage {
             // proxy is created with the real recording dimensions on those
             // phones as well.
             try {
-                XposedBridge.hookAllMethods(recCls, "setProfile", new XC_MethodHook() {
+                XpHook.hookAllMethods(this, recCls, "setProfile", new XpHook.Callback() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                         if (param.args.length < 1 || param.args[0] == null) return;
                         Object profile = param.args[0];
                         int w = getIntMember(profile, "videoFrameWidth", "getVideoFrameWidth");
@@ -243,9 +286,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 log("recorder setProfile hook failed: " + t);
             }
             try {
-                XposedBridge.hookAllMethods(recCls, "setVideoProfile", new XC_MethodHook() {
+                XpHook.hookAllMethods(this, recCls, "setVideoProfile", new XpHook.Callback() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                         if (param.args.length < 1 || param.args[0] == null) return;
                         Object profile = param.args[0];
                         int w = getIntMember(profile, "getWidth", "width");
@@ -256,9 +299,9 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 log("recorder setVideoProfile hook failed: " + t);
             }
-            XposedBridge.hookAllMethods(recCls, "getSurface", new XC_MethodHook() {
+            XpHook.hookAllMethods(this, recCls, "getSurface", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     Object result = param.getResult();
                     if (!(result instanceof Surface)) return;
                     Surface s = (Surface) result;
@@ -280,14 +323,14 @@ public class MainHook implements IXposedHookLoadPackage {
         // input surfaces pass through untouched so 10-bit/HDR recording is
         // not downgraded through the 8-bit EGL proxy.
         try {
-            Class<?> codecCls = XposedHelpers.findClass("android.media.MediaCodec", cl);
+            Class<?> codecCls = XpHook.findClass("android.media.MediaCodec", cl);
             // Remember whether each instance is an encoder or decoder so the
             // Surface passed to configure() by a decoder (its output/display
             // surface) is never mistaken for an encoder input surface.
             try {
-                XposedBridge.hookAllMethods(codecCls, "createEncoderByType", new XC_MethodHook() {
+                XpHook.hookAllMethods(this, codecCls, "createEncoderByType", new XpHook.Callback() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                         if (param.getResult() != null) {
                             synchronized (mapLock) {
                                 codecKind.put(param.getResult(), Boolean.TRUE);
@@ -295,9 +338,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                     }
                 });
-                XposedBridge.hookAllMethods(codecCls, "createDecoderByType", new XC_MethodHook() {
+                XpHook.hookAllMethods(this, codecCls, "createDecoderByType", new XpHook.Callback() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                         if (param.getResult() != null) {
                             synchronized (mapLock) {
                                 codecKind.put(param.getResult(), Boolean.FALSE);
@@ -305,9 +348,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                     }
                 });
-                XposedBridge.hookAllMethods(codecCls, "createByCodecName", new XC_MethodHook() {
+                XpHook.hookAllMethods(this, codecCls, "createByCodecName", new XpHook.Callback() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                         if (param.getResult() == null) return;
                         String name = param.args.length > 0 && param.args[0] != null
                                 ? String.valueOf(param.args[0]) : "";
@@ -326,9 +369,9 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 log("MediaCodec role hooks failed: " + t);
             }
-            XposedBridge.hookAllMethods(codecCls, "configure", new XC_MethodHook() {
+            XpHook.hookAllMethods(this, codecCls, "configure", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     MediaFormat format = null;
                     Surface inputSurface = null;
                     for (Object arg : param.args) {
@@ -371,9 +414,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             });
-            XposedBridge.hookAllMethods(codecCls, "createInputSurface", new XC_MethodHook() {
+            XpHook.hookAllMethods(this, codecCls, "createInputSurface", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     Object result = param.getResult();
                     if (!(result instanceof Surface)) return;
                     registerCodecInputSurface((Surface) result,
@@ -385,9 +428,9 @@ public class MainHook implements IXposedHookLoadPackage {
             // attaches an existing surface later (common with persistent
             // input surfaces reused across encoder sessions).
             try {
-                XposedBridge.hookAllMethods(codecCls, "setInputSurface", new XC_MethodHook() {
+                XpHook.hookAllMethods(this, codecCls, "setInputSurface", new XpHook.Callback() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                         if (param.args.length < 1 || !(param.args[0] instanceof Surface)) return;
                         boolean inputRole;
                         synchronized (mapLock) {
@@ -413,10 +456,10 @@ public class MainHook implements IXposedHookLoadPackage {
         // be substituted: a SurfaceTexture proxy negotiates RGBA/PRIVATE and
         // the app crashes or never receives images. Mark them passthrough.
         try {
-            Class<?> readerCls = XposedHelpers.findClass("android.media.ImageReader", cl);
-            XposedBridge.hookAllMethods(readerCls, "newInstance", new XC_MethodHook() {
+            Class<?> readerCls = XpHook.findClass("android.media.ImageReader", cl);
+            XpHook.hookAllMethods(this, readerCls, "newInstance", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     Object reader = param.getResult();
                     if (reader == null) return;
                     try {
@@ -432,9 +475,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             });
-            XposedBridge.hookAllMethods(readerCls, "getSurface", new XC_MethodHook() {
+            XpHook.hookAllMethods(this, readerCls, "getSurface", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     Object result = param.getResult();
                     if (result instanceof Surface) {
                         markPassthroughSurface((Surface) result);
@@ -450,10 +493,10 @@ public class MainHook implements IXposedHookLoadPackage {
         // 1c) Camera1 preview (android.hardware.Camera). Still capture and
         // MediaRecorder recording streams are not touched.
         try {
-            Class<?> cam1Cls = XposedHelpers.findClass("android.hardware.Camera", cl);
-            XC_MethodHook previewDisplayHook = new XC_MethodHook() {
+            Class<?> cam1Cls = XpHook.findClass("android.hardware.Camera", cl);
+            XpHook.Callback previewDisplayHook = new XpHook.Callback() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                protected void beforeHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length < 1 || !(param.args[0] instanceof SurfaceHolder)) return;
                     try {
                         SurfaceHolder holder = (SurfaceHolder) param.args[0];
@@ -475,10 +518,10 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             };
-            XposedBridge.hookAllMethods(cam1Cls, "setPreviewDisplay", previewDisplayHook);
-            XC_MethodHook previewTextureHook = new XC_MethodHook() {
+            XpHook.hookAllMethods(this, cam1Cls, "setPreviewDisplay", previewDisplayHook);
+            XpHook.Callback previewTextureHook = new XpHook.Callback() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                protected void beforeHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length < 1 || !(param.args[0] instanceof SurfaceTexture)) return;
                     try {
                         SurfaceTexture appTex = (SurfaceTexture) param.args[0];
@@ -512,12 +555,12 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             };
-            XposedBridge.hookAllMethods(cam1Cls, "setPreviewTexture", previewTextureHook);
-            Class<?> camParamsCls = XposedHelpers.findClass(
+            XpHook.hookAllMethods(this, cam1Cls, "setPreviewTexture", previewTextureHook);
+            Class<?> camParamsCls = XpHook.findClass(
                     "android.hardware.Camera$Parameters", cl);
-            XposedBridge.hookAllMethods(camParamsCls, "setPreviewSize", new XC_MethodHook() {
+            XpHook.hookAllMethods(this, camParamsCls, "setPreviewSize", new XpHook.Callback() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                protected void afterHookedMethod(XpHook.Param param) throws Throwable {
                     if (param.args.length >= 2
                             && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
                         int w = (Integer) param.args[0];
@@ -536,11 +579,11 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 2) CameraDeviceImpl.createCaptureSession* (all overloads)
         try {
-            Class<?> implCls = XposedHelpers.findClass(
+            Class<?> implCls = XpHook.findClass(
                     "android.hardware.camera2.impl.CameraDeviceImpl", cl);
-            XC_MethodHook sessionHook = new XC_MethodHook() {
+            XpHook.Callback sessionHook = new XpHook.Callback() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                protected void beforeHookedMethod(XpHook.Param param) throws Throwable {
                     log("session hook: " + param.method.getName());
                     for (int i = 0; i < param.args.length; i++) {
                         Object arg = param.args[i];
@@ -560,16 +603,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             };
-            XposedBridge.hookAllMethods(implCls, "createCaptureSession", sessionHook);
-            XposedBridge.hookAllMethods(implCls, "createCaptureSessionByOutputConfigurations", sessionHook);
-            XposedBridge.hookAllMethods(implCls, "createCustomCaptureSession", sessionHook);
-            XposedBridge.hookAllMethods(implCls, "createConstrainedHighSpeedCaptureSession", sessionHook);
-            XposedBridge.hookAllMethods(implCls, "createReprocessableCaptureSession", sessionHook);
-            XposedBridge.hookAllMethods(implCls, "createReprocessableCaptureSessionByConfigurations", sessionHook);
+            XpHook.hookAllMethods(this, implCls, "createCaptureSession", sessionHook);
+            XpHook.hookAllMethods(this, implCls, "createCaptureSessionByOutputConfigurations", sessionHook);
+            XpHook.hookAllMethods(this, implCls, "createCustomCaptureSession", sessionHook);
+            XpHook.hookAllMethods(this, implCls, "createConstrainedHighSpeedCaptureSession", sessionHook);
+            XpHook.hookAllMethods(this, implCls, "createReprocessableCaptureSession", sessionHook);
+            XpHook.hookAllMethods(this, implCls, "createReprocessableCaptureSessionByConfigurations", sessionHook);
             try {
-                XposedBridge.hookAllMethods(implCls, "updateOutputConfiguration", new XC_MethodHook() {
+                XpHook.hookAllMethods(this, implCls, "updateOutputConfiguration", new XpHook.Callback() {
                     @Override
-                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    protected void beforeHookedMethod(XpHook.Param param) throws Throwable {
                         for (int i = 0; i < param.args.length; i++) {
                             if (param.args[i] instanceof OutputConfiguration) {
                                 try {
@@ -1124,9 +1167,9 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         int format = -1;
         try {
-            Class<?> su = XposedHelpers.findClass(
+            Class<?> su = XpHook.findClass(
                     "android.hardware.camera2.utils.SurfaceUtils", classLoader());
-            Object v = XposedHelpers.callStaticMethod(su, "getSurfaceFormat", surface);
+            Object v = callStaticMethod(su, "getSurfaceFormat", surface);
             if (v instanceof Integer) format = (Integer) v;
         } catch (Throwable t) {
             logSurfaceUtilsFail(t);
@@ -1144,9 +1187,9 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         boolean result = false;
         try {
-            Class<?> su = XposedHelpers.findClass(
+            Class<?> su = XpHook.findClass(
                     "android.hardware.camera2.utils.SurfaceUtils", classLoader());
-            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForPreview", surface);
+            Object v = callStaticMethod(su, "isSurfaceForPreview", surface);
             if (v instanceof Boolean) result = (Boolean) v;
         } catch (Throwable t) {
             logSurfaceUtilsFail(t);
@@ -1164,9 +1207,9 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         boolean result = false;
         try {
-            Class<?> su = XposedHelpers.findClass(
+            Class<?> su = XpHook.findClass(
                     "android.hardware.camera2.utils.SurfaceUtils", classLoader());
-            Object v = XposedHelpers.callStaticMethod(su, "isSurfaceForHwVideoEncoder", surface);
+            Object v = callStaticMethod(su, "isSurfaceForHwVideoEncoder", surface);
             if (v instanceof Boolean) result = (Boolean) v;
         } catch (Throwable t) {
             logSurfaceUtilsFail(t);
@@ -1353,9 +1396,9 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             if (w <= 0 || h <= 0) {
                 try {
-                    Class<?> su = XposedHelpers.findClass(
+                    Class<?> su = XpHook.findClass(
                             "android.hardware.camera2.utils.SurfaceUtils", classLoader());
-                    Object szObj = XposedHelpers.callStaticMethod(su, "getSurfaceSize", original);
+                    Object szObj = callStaticMethod(su, "getSurfaceSize", original);
                     if (szObj instanceof android.util.Size) {
                         w = ((android.util.Size) szObj).getWidth();
                         h = ((android.util.Size) szObj).getHeight();
@@ -1386,31 +1429,67 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * Reads the module's enabled switch and strength. The module UI stores
-     * them in a preference readable through LSPosed's XSharedPreferences. Any
-     * failure falls back to enabled/100% so a missing or old UI never
-     * silently disables stabilization. Caller holds creationLock.
+     * Reads the module's enabled switch and strength from the libxposed
+     * remote preferences written by MainActivity through XposedService. Any
+     * failure (old framework without remote prefs, service not bound yet)
+     * falls back to enabled/100% so stabilization never silently disables.
+     * Caller holds creationLock.
      */
     private boolean moduleEnabled() {
         pendingStrength = 1f;
         try {
-            XSharedPreferences pref = new XSharedPreferences(MODULE_PKG, PREFS_NAME);
-            if (!pref.getFile().canRead()) {
-                if (!prefUnreadableLogged) {
-                    prefUnreadableLogged = true;
-                    log("module prefs not readable, staying enabled");
-                }
-                return true;
-            }
-            pref.reload();
+            SharedPreferences pref = getRemotePreferences(PREFS_NAME);
             int s = pref.getInt(KEY_STRENGTH, 100);
             if (s < 0) s = 0;
             if (s > 100) s = 100;
             pendingStrength = s / 100f;
             return pref.getBoolean(KEY_ENABLED, true);
         } catch (Throwable t) {
+            if (!prefUnreadableLogged) {
+                prefUnreadableLogged = true;
+                log("remote prefs unavailable, staying enabled: " + t);
+            }
             return true;
         }
+    }
+
+    private Object callStaticMethod(Class<?> cls, String name, Object... args) throws Throwable {
+        Method match = null;
+        for (Method m : cls.getDeclaredMethods()) {
+            if (!m.getName().equals(name) || !Modifier.isStatic(m.getModifiers())) continue;
+            Class<?>[] types = m.getParameterTypes();
+            if (types.length != args.length) continue;
+            boolean ok = true;
+            for (int i = 0; i < types.length; i++) {
+                if (args[i] == null) {
+                    if (types[i].isPrimitive()) { ok = false; break; }
+                } else if (!wrapType(types[i]).isInstance(args[i])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) { match = m; break; }
+        }
+        if (match == null) throw new NoSuchMethodException(cls.getName() + "." + name);
+        try {
+            return getInvoker(match).invoke(null, args);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            throw cause != null ? cause : e;
+        }
+    }
+
+    private static Class<?> wrapType(Class<?> c) {
+        if (!c.isPrimitive()) return c;
+        if (c == int.class) return Integer.class;
+        if (c == long.class) return Long.class;
+        if (c == boolean.class) return Boolean.class;
+        if (c == float.class) return Float.class;
+        if (c == double.class) return Double.class;
+        if (c == byte.class) return Byte.class;
+        if (c == short.class) return Short.class;
+        if (c == char.class) return Character.class;
+        return c;
     }
 
     private Surface proxyFor(Surface original, int widthHint, int heightHint) {
@@ -1717,6 +1796,6 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private void log(String msg) {
-        XposedBridge.log(TAG + ": " + msg);
+        ModuleLog.log(TAG, msg);
     }
 }

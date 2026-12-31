@@ -127,9 +127,19 @@ public class MotionTracker {
         }
     }
 
-    private static final float MAX_SHIFT = 0.06f;
+    // Fixed 1.25x crop (zoomInv = 0.80 in GlProxyRenderer) leaves roughly 9%
+    // per side after rotation in landscape. Horizontal wrist shake is much
+    // larger than vertical (about 7.3% vs 4.0% of frame width in the 14:44
+    // clip), so the axis budgets differ; in landscape both fit the fixed
+    // margin even at maximum rotation. In portrait coverageFit() remains the
+    // safety clamp for the rare simultaneous full-horizontal + max-rotation
+    // case. The horizontal step budget covers the full 18 px search range
+    // (18/320 = 0.056) so fast sideways motion is not clipped.
+    private static final float MAX_SHIFT_S = 0.08f;
+    private static final float MAX_SHIFT_T = 0.06f;
     private static final float MAX_ROT = 0.05f;
-    private static final float MAX_STEP_SHIFT = 0.05f;
+    private static final float MAX_STEP_SHIFT_S = 0.075f;
+    private static final float MAX_STEP_SHIFT_T = 0.06f;
     private static final float MAX_STEP_ROT = 0.04f;
     private static final float CUTOFF_HZ = 0.45f;
     /** Gradient energy (0..255 scale) at which a block reaches half texture weight. */
@@ -146,6 +156,16 @@ public class MotionTracker {
     private static final float DEADBAND_T = 0.0012f;
     private static final float DEADBAND_ROT = 0.0010f;
     private static final float MAX_SAD_PER_PIXEL = 20f;
+    // Raw camera input during fast horizontal motion is blurred and noisy:
+    // a coherent fit with most blocks on the model can still average SAD
+    // 22-28 even though the displacement is correct. Rejecting those frames
+    // made the 14:44 clip drop ~80% of frames exactly while the wrist moved
+    // sideways. Keep the tight 20 SAD gate for uncertain fits, but allow up
+    // to 32 when a clear majority of blocks are inliers and the scene has real
+    // texture; low-texture / random-noise scenes still fail as before.
+    private static final float MAX_SAD_RELAXED = 32f;
+    private static final float HIGH_SAD_MIN_INLIER_FRACTION = 0.5f;
+    private static final float HIGH_SAD_MIN_TEX = TEX_HALF;
     // Inlier radius grows with the fitted motion: near rest the tight gate
     // rejects sensor noise, in fast motion / blur / depth expansion the
     // blocks really land up to INLIER_MAX_PX off the rigid model. 0.3.5 kept
@@ -242,7 +262,7 @@ public class MotionTracker {
     // when a frame has little spatial texture, so its output gain fades in
     // with a slow average texture rather than switching per frame (which
     // would itself modulate the rotation amplitude as jitter).
-    private float lastTex;
+    float lastTex;
     private float texSlow = -1f;
     private float rotGain = 1f;
     private static final float ROT_TEX_FULL = 18f;
@@ -546,7 +566,14 @@ public class MotionTracker {
             lastSad = inlW > 0f ? inlSad / inlW : 0f;
             if (inl < 8) { failCount++; return failStep(dt); }
         }
-        if (!(inlW > 0f) || inlSad / inlW > MAX_SAD_PER_PIXEL) { failCount++; return failStep(dt); }
+        float meanInlSad = inlW > 0f ? inlSad / inlW : 0f;
+        boolean sadAccepted = inlW > 0f && meanInlSad <= MAX_SAD_PER_PIXEL;
+        if (!sadAccepted && inlW > 0f && meanInlSad <= MAX_SAD_RELAXED
+                && inl >= count * HIGH_SAD_MIN_INLIER_FRACTION
+                && lastTex >= HIGH_SAD_MIN_TEX) {
+            sadAccepted = true;
+        }
+        if (!sadAccepted) { failCount++; return failStep(dt); }
 
         // Remember the accepted rigid/similarity motion for the next frame's
         // search ordering (prediction only; it does not alter the fit).
@@ -560,8 +587,8 @@ public class MotionTracker {
         rotGain = texSlow >= ROT_TEX_FULL ? 1f
                 : (texSlow <= 0f ? 0f : texSlow / ROT_TEX_FULL);
 
-        float dS = clamp(tx / W * cropFx, MAX_STEP_SHIFT);
-        float dT = clamp(ty / H * cropFy, MAX_STEP_SHIFT);
+        float dS = clamp(tx / W * cropFx, MAX_STEP_SHIFT_S);
+        float dT = clamp(ty / H * cropFy, MAX_STEP_SHIFT_T);
         float dAng = clamp(th, MAX_STEP_ROT);
         posX += dS;
         posY += dT;
@@ -601,10 +628,10 @@ public class MotionTracker {
         // Black-border constraint: project the path estimate so the applied
         // compensation stays inside the clamp budget. The velocity state is
         // left alone so the filter keeps converging on the pan.
-        if (posX - smoothX > MAX_SHIFT) smoothX = posX - MAX_SHIFT;
-        else if (posX - smoothX < -MAX_SHIFT) smoothX = posX + MAX_SHIFT;
-        if (posY - smoothY > MAX_SHIFT) smoothY = posY - MAX_SHIFT;
-        else if (posY - smoothY < -MAX_SHIFT) smoothY = posY + MAX_SHIFT;
+        if (posX - smoothX > MAX_SHIFT_S) smoothX = posX - MAX_SHIFT_S;
+        else if (posX - smoothX < -MAX_SHIFT_S) smoothX = posX + MAX_SHIFT_S;
+        if (posY - smoothY > MAX_SHIFT_T) smoothY = posY - MAX_SHIFT_T;
+        else if (posY - smoothY < -MAX_SHIFT_T) smoothY = posY + MAX_SHIFT_T;
         // Rotation alpha-beta, fixed 0.70 Hz cutoff. The 0.25 beta scale
         // gives a slower velocity pole (less high-frequency gain) while a
         // steady rotation pan still converges to zero lag. Project the state
@@ -635,8 +662,8 @@ public class MotionTracker {
         failStreak++;
         if (failStreak <= COAST_FRAMES) {
             float decay = failStreak == 1 ? 1f : COAST_DECAY;
-            posX += clamp(stepVelS * dt * decay, MAX_STEP_SHIFT);
-            posY += clamp(stepVelT * dt * decay, MAX_STEP_SHIFT);
+            posX += clamp(stepVelS * dt * decay, MAX_STEP_SHIFT_S);
+            posY += clamp(stepVelT * dt * decay, MAX_STEP_SHIFT_T);
             posA += clamp(stepVelA * dt * decay, MAX_STEP_ROT);
             return advance(dt);
         }
@@ -644,8 +671,8 @@ public class MotionTracker {
     }
 
     private float[] output() {
-        motion[0] = deadband(clamp(posX - smoothX, MAX_SHIFT), DEADBAND_S);
-        motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT), DEADBAND_T);
+        motion[0] = deadband(clamp(posX - smoothX, MAX_SHIFT_S), DEADBAND_S);
+        motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT_T), DEADBAND_T);
         motion[2] = deadband(clamp(posA - smoothA, MAX_ROT), DEADBAND_ROT) * rotGain;
         return motion;
     }

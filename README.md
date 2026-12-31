@@ -18,13 +18,15 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
 - [x] Phase 2: causal vision tracker on a 320x180 grayscale readback
       (coarse-to-fine block matching, weighted least-squares translation +
       rotation fit with outlier trimming), trajectory smoothing, and
-      per-frame compensation (shift + aspect-correct rotation + dynamic
-      zoom for coverage) fed to the shader on the GL thread with zero
-      frame delay. One tracker per buffer orientation class (landscape /
+      per-frame compensation (shift + aspect-correct rotation + zoom for
+      coverage) fed to the shader on the GL thread with zero frame delay.
+      Since 0.4.7 the zoom is a fixed 1.25x crop (earlier builds used a
+      dynamic zoom). One tracker per buffer orientation class (landscape /
       portrait), so preview and encoder streams of the same app are both
-      stabilized. The module UI has an on/off switch backed by shared
-      preferences read through LSPosed `XSharedPreferences`; it applies to
-      camera surfaces created after the change (reopen the camera).
+      stabilized. The module UI has an on/off switch and strength slider
+      backed by libxposed remote preferences through `XposedService` since
+      0.4.7 (earlier builds used LSPosed `XSharedPreferences`); settings
+      apply to camera surfaces created after the change (reopen the camera).
 - [x] Phase 2.1 (0.3.0):
       - Block weights scaled by reference-block gradient energy, so flat
         regions (sky, walls) stop pulling the fit.
@@ -599,10 +601,66 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     is preview-only, HDR/10-bit streams pass through, and low-texture motion
     can still defeat matching.
 
+- [x] Phase 2.2.7 (0.4.7):
+  - **Modern libxposed API 101/100 migration (no legacy Xposed API 82).**
+    `MainHook` now extends `io.github.libxposed.api.XposedModule`, with the
+    entry declared in `META-INF/xposed/java_init.list` and
+    `META-INF/xposed/module.prop` (`minApiVersion=101`,
+    `targetApiVersion=101`, `staticScope=false`, `exceptionMode=protective`).
+    Removed `assets/xposed_init`, the legacy Xposed manifest metadata
+    (`xposedmodule`, `xposedminversion`, `xposedsharedprefs`,
+    `xposedscope`) and the unused `xposed_scope` resource array.
+    `XpHook` adapts API 101 interceptor chains to the existing
+    before/after callback shape, logs callback exceptions protectively and
+    enumerates overloaded methods/constructors across the class hierarchy.
+    `ModuleLog` routes logs through `XposedInterface.log` (framework module
+    log) with an Android `Log` fallback. Hidden `SurfaceUtils` calls use
+    `getInvoker(Method)` instead of `XposedHelpers.callStaticMethod`.
+  - **Remote preferences through `XposedService` (service 101.0.0).**
+    `MainHook.moduleEnabled()` reads the `visionstab` group with
+    `getRemotePreferences()` and falls back to enabled/100% if the service
+    is unavailable. `MainActivity` registers `XposedServiceHelper` once,
+    writes the remote group, migrates existing local `visionstab` values
+    when the remote group has none yet, and displays the framework/API and
+    service connection status. Local preferences remain a UI fallback, but
+    hooked apps only read the framework remote group while the service is
+    connected; changes still take effect on newly created camera surfaces.
+  - **Build toolchain.** `compileSdk 36`, `buildToolsVersion "36.0.0"`,
+    AGP 8.10.1 and Gradle 8.11.1 (required by service 101.0.0's minCompileSdk
+    36); `targetSdk` remains 34 and `minSdk` 28. The service AAR contributes
+    its `${applicationId}.XposedService` provider to the merged manifest.
+    Version 0.4.7 (versionCode 20).
+  - **Horizontal wrist-motion stability.** The previous fixed crop work is
+    kept as a constant 1.25x center crop (`FIXED_ZOOM_INV = 0.80f`) with
+    dynamic zoom state/policy removed; `coverageFit()` remains only as a
+    safety clamp. Axis-specific shift/step budgets give horizontal motion
+    more room than vertical (`MAX_SHIFT_S=0.08`, `MAX_SHIFT_T=0.06`,
+    `MAX_STEP_SHIFT_S=0.075`, `MAX_STEP_SHIFT_T=0.06`, `MAX_ROT=0.05`,
+    `MAX_STEP_ROT=0.04`). The gray readback shader now box-downsamples 3x3
+    via `uTexel` before block matching to reduce aliasing/noise.
+  - **Adaptive SAD acceptance.** Live 0.4.6 logs showed mean SAD 22-28 with
+    high inliers (15-22 of 28 blocks) yet 59-83 of 90 frames failing the
+    old strict SAD gate. `MotionTracker` keeps `MAX_SAD_PER_PIXEL=20` and
+    accepts up to `MAX_SAD_RELAXED=32` only when inliers are at least 50%
+    of blocks and slow texture is above half-texture (`TEX_HALF`).
+  - Verification: full module Java sources compile with `javac` against
+    Android API 34 + libxposed API 101.0.1 + service 101.0.0 + interface
+    101.0.0. `Probe` passes the fixed-crop/coverage checks. Offline replay
+    (synthetic suite + stored real clips) with the relaxed SAD gate kept
+    synthetic failure counts unchanged (fastpan 3/6, shake 0/1, stress 1/3,
+    fastpan_blur 2, shake_blur 1, lowtex 10, smooth 149) and translation
+    residual within ~1.7 percentage points of baseline; rotation residuals
+    were mostly unchanged. `new1444` is the already-stabilized output of the
+    previous build, so its second-pass replay is not raw-motion evidence.
+    Live 0.4.7 camera verification on Vector-TS and a fresh horizontal
+    wrist-motion clip are still pending.
+
 ## Install
 
-1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
-   scripted path below is `/data/adb/lspd/cli`).
+1. Install a modern libxposed-compatible framework (recent LSPosed,
+   Vector-TS `zygisk_vector`, or another framework implementing libxposed
+   API 101 and the `XposedService` provider). Legacy API 82-only frameworks
+   cannot load 0.4.7. The scripted path below is `/data/adb/lspd/cli`.
 2. Build `app-debug.apk` (GitHub Actions workflow `build.yml` produces it
    as an artifact) and install it.
 3. Enable VisionStab. Scope:
@@ -626,11 +684,16 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
      root (it checks PATH, LSPosed/root-manager dirs and Termux); without
      it the current camera apps are still added and the script/button warns
      that new installs will not be included automatically. Stock LSPosed
-     has no CLI: use the manager's recommended scope from `xposed_scope` and
-     add the camera apps you use.
+     has no CLI: add the camera apps you use manually in the manager's
+     scope screen. The module intentionally declares no static scope list
+     and never selects all camera apps by itself.
    Force-stop the app (or just reopen it) after it enters the scope;
    scope changes apply to new processes and need no reboot.
-4. Logs: `adb logcat | grep VisionStab` (tag `Xposed`).
+4. Open VisionStab and verify the status shows the Xposed service connected
+   (`XposedService`); if it shows local fallback, the framework did not
+   deliver the service binder and hook settings remain at defaults
+   (enabled, 100%). Logs: LSPosed/Vector module logs (tag `VisionStab`),
+   plus `adb logcat | grep VisionStab` as fallback.
 
 > Warning: hooks modify WhatsApp/TikTok/Instagram in-memory. Use a test
 > account first if you scope those apps; anti-abuse detection may react.
@@ -638,5 +701,6 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
 
 ## Build
 
-Requires JDK 17 and Android SDK 34. `gradle assembleDebug` (or use the
-GitHub Actions workflow, which builds the debug APK).
+Requires JDK 17, Android SDK 36 (platform and build-tools 36.0.0),
+AGP 8.10.1 and Gradle 8.11.1. `gradle assembleDebug` (or use the GitHub
+Actions workflow, which builds the debug APK).

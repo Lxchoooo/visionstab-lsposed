@@ -18,7 +18,11 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.lang.ref.WeakReference;
 import java.util.concurrent.TimeUnit;
+
+import io.github.libxposed.service.XposedService;
+import io.github.libxposed.service.XposedServiceHelper;
 
 public class MainActivity extends Activity {
 
@@ -26,8 +30,16 @@ public class MainActivity extends Activity {
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_STRENGTH = "strength";
 
+    private static boolean serviceListenerRegistered;
+    private static volatile XposedService boundService;
+    private static volatile String serviceInfo = "";
+    private static volatile String serviceError = "";
+    private static WeakReference<MainActivity> currentActivity = new WeakReference<>(null);
+
     private SharedPreferences prefs;
-    private boolean worldReadable;
+    private SharedPreferences legacyPrefs;
+    private boolean usingRemote;
+    private boolean updatingUi;
     private Switch toggle;
     private TextView status;
     private TextView strengthLabel;
@@ -38,7 +50,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        prefs = openPrefs();
+        legacyPrefs = openLegacyPrefs();
+        prefs = legacyPrefs;
+        currentActivity = new WeakReference<>(this);
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout root = new LinearLayout(this);
@@ -60,14 +74,11 @@ public class MainActivity extends Activity {
 
         toggle = new Switch(this);
         toggle.setText("Estabilización activada");
-        toggle.setChecked(prefs == null || prefs.getBoolean(KEY_ENABLED, true));
-        toggle.setEnabled(prefs != null);
         toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (prefs != null) {
-                    prefs.edit().putBoolean(KEY_ENABLED, isChecked).commit();
-                }
+                if (updatingUi) return;
+                persistBoolean(KEY_ENABLED, isChecked);
                 updateStatus();
             }
         });
@@ -80,13 +91,13 @@ public class MainActivity extends Activity {
 
         strengthBar = new SeekBar(this);
         strengthBar.setMax(100);
-        strengthBar.setProgress(moduleStrength());
-        strengthBar.setEnabled(prefs != null);
         strengthBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                if (fromUser && prefs != null) {
-                    prefs.edit().putInt(KEY_STRENGTH, progress).commit();
+                if (updatingUi) return;
+                if (fromUser) {
+                    persistInt(KEY_STRENGTH, progress);
+                    updateStatus();
                 }
                 updateStrengthLabel(progress);
             }
@@ -100,7 +111,7 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(strengthBar);
-        updateStrengthLabel(strengthBar.getProgress());
+        updateStrengthLabel(100);
 
         status = new TextView(this);
         status.setTextSize(13f);
@@ -142,41 +153,181 @@ public class MainActivity extends Activity {
                 + "de cámara en el gestor de LSPosed.\n"
                 + "3. Fuerza la detención y reabre la app objetivo.\n"
                 + "4. El interruptor y la fuerza se leen al crear una superficie de "
-                + "cámara nueva; si los cambias a mitad de sesión, cierra y reabre "
-                + "la cámara.\n"
+                + "cámara nueva; si los cambios no llegan, reabre la cámara o "
+                + "reinicia la app objetivo.\n"
                 + "5. Fuerza 100% compensa todo el movimiento detectado; valores "
                 + "menores suavizan menos y recortan menos el encuadre.\n\n"
-                + "Registro: logcat -s Xposed | grep VisionStab\n"
+                + "Registro: LSPosed/Vector → Registros\n"
                 + "Etiquetas: VisionStab, VisionStab/GL");
         root.addView(help);
 
         setContentView(scroll);
+        syncControlsFromPrefs();
+        ensureServiceListener();
+        if (boundService != null) onServiceBoundUi();
         updateStatus();
     }
 
-    private SharedPreferences openPrefs() {
+    @Override
+    protected void onDestroy() {
+        MainActivity current = currentActivity.get();
+        if (current == this) currentActivity = new WeakReference<>(null);
+        super.onDestroy();
+    }
+
+    private SharedPreferences openLegacyPrefs() {
         try {
-            SharedPreferences p = getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE);
-            worldReadable = true;
-            return p;
-        } catch (SecurityException e) {
-            try {
-                return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            } catch (Throwable t) {
-                return null;
-            }
+            return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         } catch (Throwable t) {
             return null;
         }
     }
 
+    private void ensureServiceListener() {
+        if (serviceListenerRegistered) return;
+        serviceListenerRegistered = true;
+        XposedServiceHelper.registerListener(new XposedServiceHelper.OnServiceListener() {
+            @Override
+            public void onServiceBind(final XposedService service) {
+                boundService = service;
+                serviceError = "";
+                final MainActivity act = currentActivity.get();
+                if (act != null) {
+                    act.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            act.onServiceBoundUi();
+                        }
+                    });
+                }
+            }
+
+            @Override
+            public void onServiceDied(final XposedService service) {
+                if (boundService == service) boundService = null;
+                final MainActivity act = currentActivity.get();
+                if (act != null) {
+                    act.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            act.onServiceDiedUi();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void onServiceBoundUi() {
+        XposedService service = boundService;
+        if (service == null) return;
+        try {
+            SharedPreferences remote = service.getRemotePreferences(PREFS_NAME);
+            serviceInfo = service.getFrameworkName() + " " + service.getFrameworkVersion()
+                    + " (API " + service.getApiVersion() + ")";
+            migrateLegacySettings(remote);
+            prefs = remote;
+            usingRemote = true;
+            serviceError = "";
+        } catch (Throwable t) {
+            usingRemote = false;
+            prefs = legacyPrefs;
+            serviceInfo = "";
+            String msg = t.getMessage();
+            serviceError = msg != null ? msg : t.toString();
+        }
+        syncControlsFromPrefs();
+        updateStatus();
+    }
+
+    private void onServiceDiedUi() {
+        usingRemote = false;
+        prefs = legacyPrefs;
+        serviceInfo = "";
+        serviceError = "servicio desconectado";
+        syncControlsFromPrefs();
+        updateStatus();
+    }
+
+    private void migrateLegacySettings(SharedPreferences remote) {
+        if (legacyPrefs == null) return;
+        try {
+            boolean hasEnabled = remote.contains(KEY_ENABLED);
+            boolean hasStrength = remote.contains(KEY_STRENGTH);
+            if (hasEnabled && hasStrength) return;
+            if (!legacyPrefs.contains(KEY_ENABLED) && !legacyPrefs.contains(KEY_STRENGTH)) return;
+            SharedPreferences.Editor editor = remote.edit();
+            if (!hasEnabled && legacyPrefs.contains(KEY_ENABLED)) {
+                editor.putBoolean(KEY_ENABLED, legacyPrefs.getBoolean(KEY_ENABLED, true));
+            }
+            if (!hasStrength && legacyPrefs.contains(KEY_STRENGTH)) {
+                editor.putInt(KEY_STRENGTH,
+                        clampStrength(legacyPrefs.getInt(KEY_STRENGTH, 100)));
+            }
+            editor.commit();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void persistBoolean(String key, boolean value) {
+        SharedPreferences current = prefs;
+        if (current != null) {
+            try {
+                current.edit().putBoolean(key, value).apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (legacyPrefs != null && legacyPrefs != current) {
+            try {
+                legacyPrefs.edit().putBoolean(key, value).apply();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void persistInt(String key, int value) {
+        SharedPreferences current = prefs;
+        if (current != null) {
+            try {
+                current.edit().putInt(key, value).apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (legacyPrefs != null && legacyPrefs != current) {
+            try {
+                legacyPrefs.edit().putInt(key, value).apply();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void syncControlsFromPrefs() {
+        if (toggle == null || strengthBar == null) return;
+        updatingUi = true;
+        try {
+            toggle.setEnabled(prefs != null);
+            strengthBar.setEnabled(prefs != null);
+            boolean enabled = prefs == null || prefs.getBoolean(KEY_ENABLED, true);
+            toggle.setChecked(enabled);
+            int strength = moduleStrength();
+            strengthBar.setProgress(strength);
+            updateStrengthLabel(strength);
+        } catch (Throwable ignored) {
+        } finally {
+            updatingUi = false;
+        }
+    }
+
+    private static int clampStrength(int s) {
+        if (s < 0) return 0;
+        if (s > 100) return 100;
+        return s;
+    }
+
     private int moduleStrength() {
         if (prefs == null) return 100;
         try {
-            int s = prefs.getInt(KEY_STRENGTH, 100);
-            if (s < 0) return 0;
-            if (s > 100) return 100;
-            return s;
+            return clampStrength(prefs.getInt(KEY_STRENGTH, 100));
         } catch (Throwable t) {
             return 100;
         }
@@ -189,7 +340,7 @@ public class MainActivity extends Activity {
 
     private void updateStatus() {
         if (status == null) return;
-        String version = "0.4.6";
+        String version = "0.4.7";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Throwable ignored) {
@@ -199,13 +350,16 @@ public class MainActivity extends Activity {
         sb.append("Estado: ").append(enabled ? "activada" : "desactivada");
         sb.append("  ·  fuerza ").append(moduleStrength()).append("%");
         sb.append("  ·  módulo ").append(version);
-        if (prefs == null) {
+        if (usingRemote) {
+            sb.append("\nServicio Xposed conectado: ").append(serviceInfo);
+        } else if (!serviceError.isEmpty()) {
+            sb.append("\nServicio Xposed no disponible (").append(serviceError)
+                    .append("); usando preferencias locales.");
+        } else if (prefs == null) {
             sb.append("\nNo se pudo abrir la configuración compartida.");
-        } else if (!worldReadable) {
-            sb.append("\nAviso: LSPosed no está presente en este proceso; el interruptor "
-                    + "puede no llegar a las apps enganchadas.");
         } else {
-            sb.append("\nPreferencias compartidas listas para LSPosed.");
+            sb.append("\nEsperando servicio Xposed/Vector… las preferencias locales "
+                    + "se sincronizan al conectar.");
         }
         status.setText(sb.toString());
     }

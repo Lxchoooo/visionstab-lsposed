@@ -2,28 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
-        android:label="VisionStab"
+        android:label="@string/app_name"
+        android:description="@string/module_description"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:supportsRtl="true">
-
-        <!-- LSPosed / Xposed module metadata -->
-        <meta-data
-            android:name="xposedmodule"
-            android:value="true" />
-        <meta-data
-            android:name="xposeddescription"
-            android:value="Vision-only video stabilization for Camera2/Camera1 apps (no gyroscope needed)" />
-        <meta-data
-            android:name="xposedminversion"
-            android:value="82" />
-        <!-- Enables LSPosed "new XSharedPreferences" so the on/off switch in
-             MainActivity can be read from hooked camera apps. -->
-        <meta-data
-            android:name="xposedsharedprefs"
-            android:value="true" />
-        <meta-data
-            android:name="xposedscope"
-            android:resource="@array/xposed_scope" />
 
         <activity
             android:name=".MainActivity"

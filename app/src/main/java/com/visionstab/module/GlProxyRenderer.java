@@ -23,8 +23,6 @@ import java.util.WeakHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-import de.robv.android.xposed.XposedBridge;
-
 /**
  * Owns a dedicated GL thread, an EGL/GLES2 context and a pool of proxy
  * SurfaceTextures. Real camera frames arrive on a proxy SurfaceTexture;
@@ -38,8 +36,8 @@ import de.robv.android.xposed.XposedBridge;
  * MotionTracker on the same thread, so the compensation computed from a
  * frame is applied to that same frame (no frame delay). Every proxy with
  * the same buffer orientation applies the shared compensation in its
- * fragment shader; coverage is guaranteed by a dynamic zoom derived from
- * the shift and rotation of the current frame.
+ * fragment shader; a fixed 1.25x crop provides the margin for compensation
+ * (no dynamic zoom), with coverageFit() left only as a safety clamp.
  *
  * Coordinates: the tracker and the shader compensation work in the tracking
  * buffer's normalised texture coordinates (s right, t down, 0..1 across the
@@ -100,29 +98,15 @@ public class GlProxyRenderer {
     public static boolean isInternalTexture(SurfaceTexture tex) {
         return tex != null && INTERNAL_TEXTURES.contains(tex);
     }
-    /** Zoom when no compensation is needed (1.0 = no crop). */
-    private static final float ZOOM_BASE = 0.95f;
-    /** Hard lower bound for zoomInv (1/1.25). */
-    private static final float ZOOM_MIN = 0.80f;
     /**
-     * 0.4.2 zoom policy (hold05_12): the tightest required crop is held for
-     * 0.5 s and then released at 0.25/s (clamped to the current request), while
-     * the rendered zoom follows at 12/s inward and 4%/frame outward (at 30 fps:
-     * -ln(0.96) * 30 = 1.2246/s). Previously target zoom moved with every shake
-     * frame at 3/s, causing repeated zoom reversals and coverageFit() trims on
-     * 11-22% of frames; the hold removed most of that crop pumping. While the
-     * follower is still closing, coverageFit() trims the applied shift/rotation
-     * just enough to stay inside the buffer (allowed overshoot COVERAGE_EPS).
+     * Fixed 1.25x crop used for every frame. Dynamic zoom pumped the framing
+     * and left the horizontal crop tight during fast wrist shake; a constant
+     * 0.80 (1/1.25) margin gives enough headroom for the tracker's shift and
+     * rotation budgets without ever chasing the motion. coverageFit() remains
+     * as a safety clamp only for values outside those budgets.
      */
-    private static final float ZOOM_IN_RATE = 12.0f;
-    private static final float ZOOM_OUT_RATE = 1.2246f;
-    private static final float ZOOM_RELEASE_RATE = 0.25f;
-    private static final long ZOOM_HOLD_NANOS = 500_000_000L;
-    /**
-     * Buffer fraction of coverage allowed to overshoot while the eased
-     * zoom catches up (bisection tolerance). 0.004 = up to ~5 px of clamped
-     * border at 1280 px on the worst transition frame, mean ~1 px.
-     */
+    static final float FIXED_ZOOM_INV = 0.80f;
+    /** Buffer fraction allowed to overshoot the fixed crop (bisection tolerance). */
     static final float COVERAGE_EPS = 0.004f;
 
     private final HandlerThread thread;
@@ -151,6 +135,7 @@ public class GlProxyRenderer {
     private int grayAttribPos;
     private int grayUniformSampler;
     private int grayUniformCrop;
+    private int grayUniformTexel;
     private ByteBuffer readBuffer;
     private byte[] rgbaScratch;
     private byte[] grayScratchLandscape;
@@ -211,10 +196,6 @@ public class GlProxyRenderer {
         float t;
         float rot;
         float aspect = 1f;
-        float zoom = ZOOM_BASE;
-        float zoomEnv = ZOOM_BASE;
-        long zoomHoldStart;
-        long lastZoomNanos;
         /** System.nanoTime of the last rendered frame, 0 if none. */
         long lastFrameNanos;
         int logCounter;
@@ -239,10 +220,6 @@ public class GlProxyRenderer {
             s = 0f;
             t = 0f;
             rot = 0f;
-            zoom = ZOOM_BASE;
-            zoomEnv = ZOOM_BASE;
-            zoomHoldStart = 0L;
-            lastZoomNanos = 0L;
             lastFrameNanos = 0L;
             lastFailSeen = 0;
             glNanosSum = 0L;
@@ -253,39 +230,9 @@ public class GlProxyRenderer {
             perfFrames = 0;
         }
 
-        /** Keeps filter path, compensation and zoom; restarts only the template. */
+        /** Keeps filter path and compensation; restarts only the template. */
         void handoff() {
             tracker.resetTemplate();
-        }
-
-        /**
-         * hold05_12: tighten to the current coverage request immediately,
-         * hold the tightest request for 0.5 s, then release it at 0.25/s while
-         * clamping the envelope to the current request. The rendered zoom
-         * follows with nextZoom() (12/s in, 1.2246/s out).
-         */
-        void updateZoom(float target, long nowNanos) {
-            if (!(target > 0f)) target = ZOOM_BASE;
-            if (target > ZOOM_BASE) target = ZOOM_BASE;
-            if (target < ZOOM_MIN) target = ZOOM_MIN;
-            if (!(zoomEnv >= ZOOM_MIN) || zoomEnv > ZOOM_BASE) zoomEnv = ZOOM_BASE;
-            long dtNs = lastZoomNanos == 0L ? 33_333_333L : nowNanos - lastZoomNanos;
-            if (dtNs < 0L) dtNs = 0L;
-            if (dtNs > 100_000_000L) dtNs = 100_000_000L;
-            float dtSec = dtNs / 1e9f;
-            lastZoomNanos = nowNanos;
-            if (target < zoomEnv) {
-                zoomEnv = target;
-                zoomHoldStart = nowNanos;
-            } else if (zoomEnv < ZOOM_BASE) {
-                if (nowNanos - zoomHoldStart >= ZOOM_HOLD_NANOS) {
-                    zoomEnv = Math.min(ZOOM_BASE, zoomEnv + ZOOM_RELEASE_RATE * dtSec);
-                }
-            } else {
-                zoomEnv = ZOOM_BASE;
-            }
-            if (zoomEnv > target) zoomEnv = target;
-            zoom = nextZoom(zoom, zoomEnv, dtSec);
         }
     }
 
@@ -309,14 +256,14 @@ public class GlProxyRenderer {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + " setThreadPriority failed (continuing): " + t);
+                ModuleLog.error(TAG, "setThreadPriority failed (continuing)", t);
             }
             try {
                 initEgl();
                 compileProgram();
             } catch (Throwable t) {
                 initFailed = true;
-                XposedBridge.log(TAG + " init failed: " + t);
+                ModuleLog.error(TAG, "init failed", t);
             } finally {
                 initLatch.countDown();
             }
@@ -713,24 +660,16 @@ public class GlProxyRenderer {
             float useS = 0f;
             float useT = 0f;
             float useRot = 0f;
-            float targetZoom = ZOOM_BASE;
             if (ts.known) {
                 float gain = strength;
                 useS = ts.s * gain;
                 useT = ts.t * gain;
                 useRot = ts.rot * gain;
-                targetZoom = zoomTargetFor(useS, useT, useRot, aspect);
             }
-            if (isSourceFrame) {
-                ts.updateZoom(targetZoom, now);
-            } else if (!ts.known) {
-                ts.updateZoom(ZOOM_BASE, now);
-            }
-            float zoomInv = ts.zoom;
-            // While the zoom follower is still closing, scale the applied
-            // compensation back along the same ray (s, t, rot together,
-            // direction preserved) until the sampled region fits the current
-            // crop within COVERAGE_EPS; the trim returns to 1 as it arrives.
+            float zoomInv = FIXED_ZOOM_INV;
+            // Safety clamp only: with the fixed crop and the tracker budgets
+            // this is 1 on normal frames, but it still prevents black borders
+            // if a scaled/out-of-range compensation ever exceeds the margin.
             float fit = coverageFit(zoomInv, useS, useT, useRot, aspect, COVERAGE_EPS);
             useS *= fit;
             useT *= fit;
@@ -868,6 +807,7 @@ public class GlProxyRenderer {
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p.texId);
             GLES20.glUniform1i(grayUniformSampler, 0);
             GLES20.glUniform2f(grayUniformCrop, fx, fy);
+            GLES20.glUniform2f(grayUniformTexel, fx / tw, fy / th);
             GLES20.glEnableVertexAttribArray(grayAttribPos);
             GLES20.glVertexAttribPointer(grayAttribPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
@@ -906,7 +846,8 @@ public class GlProxyRenderer {
                 long spanNs = Math.max(nowNanos - state.windowStartNanos, 1L);
                 log("comp[" + state.name + "] s=" + state.s + " t=" + state.t + " rot=" + state.rot
                         + " A=" + aspect + " inl=" + state.tracker.lastInliers + "/" + state.tracker.lastBlocks
-                        + " sad=" + state.tracker.lastSad + " gain=" + strength + " fails=" + fails
+                        + " sad=" + state.tracker.lastSad + " tex=" + state.tracker.lastTex
+                        + " zoom=" + FIXED_ZOOM_INV + " gain=" + strength + " fails=" + fails
                         + " glUs=" + (state.glNanosSum / pf / 1000L) + "/" + (state.glNanosMax / 1000L)
                         + " mtUs=" + (state.matchNanosSum / pf / 1000L) + "/" + (state.matchNanosMax / 1000L)
                         + " dtUs=" + (spanNs / pf / 1000L));
@@ -924,46 +865,6 @@ public class GlProxyRenderer {
             // framebuffer 0 and would otherwise render off-screen.
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         }
-    }
-
-    /**
-     * Smallest zoomInv that keeps the whole sampled region inside the
-     * buffer for the given shift and rotation (aspect-corrected sampling).
-     * The rotated sample for a corner of the zoomed view grows by
-     * 0.5*zoomInv*(|ca| + |sa|/A) along s and 0.5*zoomInv*(|sa|*A + |ca|)
-     * along t, and the shift adds on top; both must stay within +-0.5.
-     */
-    static float zoomTargetFor(float s, float t, float rot, float aspect) {
-        if (!(aspect > 0f)) return ZOOM_BASE;
-        float sa = Math.abs((float) Math.sin(rot));
-        float ca = Math.abs((float) Math.cos(rot));
-        float ds = ca + sa / aspect;
-        float dt = sa * aspect + ca;
-        float limS = (1f - 2f * Math.abs(s)) / Math.max(ds, 1e-3f);
-        float limT = (1f - 2f * Math.abs(t)) / Math.max(dt, 1e-3f);
-        float lim = Math.min(limS, limT);
-        float target = ZOOM_BASE;
-        if (lim < target) target = lim * 0.99f;
-        if (target < ZOOM_MIN) target = ZOOM_MIN;
-        if (target > ZOOM_BASE) target = ZOOM_BASE;
-        return target;
-    }
-
-    /**
-     * Eased zoom follower, frame-rate independent via dtSec: ZOOM_IN_RATE
-     * when the target needs a tighter crop, ZOOM_OUT_RATE when it relaxes.
-     */
-    static float nextZoom(float current, float target, float dtSec) {
-        if (!(current > 0f)) current = ZOOM_BASE;
-        if (!(target > 0f)) target = ZOOM_BASE;
-        if (!(dtSec > 0f)) dtSec = 1f / 30f;
-        if (dtSec > 0.1f) dtSec = 0.1f;
-        float rate = target < current ? ZOOM_IN_RATE : ZOOM_OUT_RATE;
-        float k = 1f - (float) Math.exp(-rate * dtSec);
-        float v = current + k * (target - current);
-        if (v > ZOOM_BASE) v = ZOOM_BASE;
-        if (v < ZOOM_MIN) v = ZOOM_MIN;
-        return v;
     }
 
     /**
@@ -1142,10 +1043,26 @@ public class GlProxyRenderer {
                     "varying vec2 vUv;\n" +
                     "uniform samplerExternalOES uSampler;\n" +
                     "uniform vec2 uCrop;\n" +
+                    "uniform vec2 uTexel;\n" +
                     "void main() {\n" +
                     "  vec2 raw = vec2(vUv.x, 1.0 - vUv.y);\n" +
                     "  vec2 tc = 0.5 + (raw - 0.5) * uCrop;\n" +
-                    "  float l = dot(texture2D(uSampler, tc).rgb, vec3(0.299, 0.587, 0.114));\n" +
+                    // 3x3 box over the destination pixel footprint: a raw
+                    // 1080p camera frame is downsampled ~6x to 320x180, and
+                    // single-tap bilinear aliased sensor noise into SAD 20-28
+                    // during fast wrist motion. Averaging taps suppresses that
+                    // noise/aliasing before block matching.
+                    "  vec2 d = uTexel * 0.3333;\n" +
+                    "  vec3 c = texture2D(uSampler, tc + vec2(-d.x, -d.y)).rgb\n" +
+                    "         + texture2D(uSampler, tc + vec2(0.0, -d.y)).rgb\n" +
+                    "         + texture2D(uSampler, tc + vec2(d.x, -d.y)).rgb\n" +
+                    "         + texture2D(uSampler, tc + vec2(-d.x, 0.0)).rgb\n" +
+                    "         + texture2D(uSampler, tc).rgb\n" +
+                    "         + texture2D(uSampler, tc + vec2(d.x, 0.0)).rgb\n" +
+                    "         + texture2D(uSampler, tc + vec2(-d.x, d.y)).rgb\n" +
+                    "         + texture2D(uSampler, tc + vec2(0.0, d.y)).rgb\n" +
+                    "         + texture2D(uSampler, tc + vec2(d.x, d.y)).rgb;\n" +
+                    "  float l = dot(c / 9.0, vec3(0.299, 0.587, 0.114));\n" +
                     "  gl_FragColor = vec4(l, l, l, 1.0);\n" +
                     "}\n";
             int vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader);
@@ -1165,6 +1082,7 @@ public class GlProxyRenderer {
             grayAttribPos = GLES20.glGetAttribLocation(grayProgram, "aPos");
             grayUniformSampler = GLES20.glGetUniformLocation(grayProgram, "uSampler");
             grayUniformCrop = GLES20.glGetUniformLocation(grayProgram, "uCrop");
+            grayUniformTexel = GLES20.glGetUniformLocation(grayProgram, "uTexel");
             int maxBytes = MAX_TRACK_DIM * MAX_TRACK_DIM * 4;
             readBuffer = ByteBuffer.allocateDirect(maxBytes)
                     .order(java.nio.ByteOrder.nativeOrder());
@@ -1249,6 +1167,6 @@ public class GlProxyRenderer {
     }
 
     private void log(String msg) {
-        XposedBridge.log(TAG + ": " + msg);
+        ModuleLog.log(TAG, msg);
     }
 }

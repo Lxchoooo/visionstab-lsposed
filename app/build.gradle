@@ -4,14 +4,15 @@ plugins {
 
 android {
     namespace "com.visionstab.module"
-    compileSdk 34
+    compileSdk 36
+    buildToolsVersion "36.0.0"
 
     defaultConfig {
         applicationId "com.visionstab.module"
         minSdk 28
         targetSdk 34
-        versionCode 19
-        versionName "0.4.6"
+        versionCode 20
+        versionName "0.4.7"
     }
 
     signingConfigs {
@@ -40,5 +41,8 @@ android {
 }
 
 dependencies {
-    compileOnly "de.robv.android.xposed:api:82"
+    // Modern libxposed API (interceptor-chain hooks, remote preferences).
+    compileOnly "io.github.libxposed:api:101.0.1"
+    // Module-app side of the framework service used to write remote prefs.
+    implementation "io.github.libxposed:service:101.0.0"
 }
