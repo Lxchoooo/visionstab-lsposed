@@ -12,6 +12,7 @@ import android.opengl.GLES20;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
+import android.os.SystemClock;
 import android.view.Surface;
 
 import java.nio.ByteBuffer;
@@ -561,6 +562,24 @@ public class GlProxyRenderer {
         }
     }
 
+    /**
+     * Converts a camera sensor timestamp to the monotonic timebase used by
+     * the EGL surface and MediaRecorder audio. Camera2 sensor timestamps are
+     * either monotonic or elapsedRealtime (includes deep sleep); comparing
+     * the stamp with both clocks at the current frame identifies the source
+     * even when the two clocks have drifted far apart after a long suspend.
+     */
+    private static long encoderMonotonicPts(long frameStamp, long monoNow) {
+        if (frameStamp <= 0L) return 0L;
+        long bootNow = SystemClock.elapsedRealtimeNanos();
+        long errMono = Math.abs(frameStamp - monoNow);
+        long errBoot = Math.abs(frameStamp - bootNow);
+        if (errBoot < errMono) {
+            return frameStamp - (bootNow - monoNow);
+        }
+        return frameStamp;
+    }
+
     private void render(Proxy p) {
         if (p == null || p.released || p.failed || initFailed) return;
         SurfaceTexture pst = p.surfaceTexture;
@@ -741,13 +760,18 @@ public class GlProxyRenderer {
                 // (measured on 0.4.0: 63/651 frame gaps >=38 ms around a 33 ms
                 // mean, while content motion stayed a steady 30 fps). Forward
                 // the camera timestamp captured above, keeping it strictly
-                // monotonic for MediaCodec. If a fallback timestamp already
-                // moved the clock past the sensor clock, shift the whole
-                // sensor timeline once (constant offset keeps the cadence
-                // exact instead of sending every later frame down fallback).
+                // monotonic for MediaCodec. Sensor timestamps may use the
+                // elapsedRealtime (includes deep sleep) timebase while EGL and
+                // MediaRecorder audio use monotonic; mixing them adds the
+                // suspend-time skew as a leading empty edit in the MP4, so
+                // convert the sensor clock to monotonic first. If a fallback
+                // timestamp already moved the clock past the sensor clock,
+                // shift the whole sensor timeline once (constant offset keeps
+                // the cadence exact instead of using fallback every frame).
+                long sensorPts = encoderMonotonicPts(frameStamp, now);
                 long pts;
-                if (frameStamp > 0L) {
-                    pts = frameStamp + p.sensorPtsOffset;
+                if (sensorPts > 0L) {
+                    pts = sensorPts + p.sensorPtsOffset;
                     if (p.lastPresentationNanos > 0L && pts <= p.lastPresentationNanos) {
                         long shift = p.lastPresentationNanos + 1_000_000L - pts;
                         p.sensorPtsOffset += shift;

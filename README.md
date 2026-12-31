@@ -501,6 +501,38 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     translation, zoom, coverage, or failure handling.
   - Verification: all module Java sources compile with `javac` (Android API
     34 + Xposed API 82). Known limits unchanged.
+- [x] Phase 2.2.4 (0.4.4):
+  - **Fix recordings reporting a ~30 minute duration and failing to play.**
+    Since 0.4.1 the module forwards camera sensor timestamps to the encoder
+    via `eglPresentationTimeANDROID` to remove GL queue-time cadence jitter.
+    On the test device Camera2 reports sensor timestamps in the
+    `elapsedRealtime` (`CLOCK_BOOTTIME`) timebase, while EGL and
+    MediaRecorder audio use the monotonic timebase. Deep sleep makes the two
+    clocks diverge; the MP4 muxer normalizes audio to zero and preserves the
+    difference as a leading empty edit on the video track, so a 5-14 s clip
+    gets a ~1800 s container duration with the video starting at ~1794 s and
+    players refuse to play it.
+  - **Evidence.** Six affected Moto gallery trash recordings from 2026-12-30
+    21:18-21:25 show normal video/audio stream durations (1.5-15.1 s) but
+    format durations of 1796-1810 s, video `start_time` of 1794.54-1794.64 s,
+    audio starting at 0, and an MP4 edit list with a ~1794.5 s empty edit on
+    the video track.
+    Earlier recordings made before 0.4.1 have video and audio starts within
+    0-32 ms. At diagnosis the device clocks differed by ~1825 s, matching the
+    cumulative deep-sleep skew. The bug is independent of the rotation/filter
+    changes and affects both 0.4.2 and 0.4.3.
+  - **Fix.** Detect whether the frame sensor timestamp matches monotonic
+    `System.nanoTime()` or `SystemClock.elapsedRealtimeNanos()` by comparing
+    it against both clocks at the current frame, and convert
+    `elapsedRealtime` stamps to the monotonic timebase before forwarding them
+    to the encoder. This keeps the exact sensor cadence (the original reason
+    for forwarding PTS) while matching the EGL/audio timebase, so the muxer
+    produces normal 0-based video timestamps again. The existing fallback and
+    strictly-monotonic clamp remain unchanged.
+  - Verification: full module Java sources compile with `javac` (Android API
+    34 + Xposed API 82); rotation/filter benchmarks are unchanged. Known
+    limit: clips already recorded with the skewed edit list need a remux to
+    remove the empty edit; the module fix applies to new recordings.
 
 ## Install
 
