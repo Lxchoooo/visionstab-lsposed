@@ -101,6 +101,9 @@ public class MainHook implements IXposedHookLoadPackage {
     private final Map<Surface, WeakReference<Object>> recorderSurfaces = new WeakHashMap<>();
     private final Map<Object, int[]> codecSizes = new WeakHashMap<>();
     private final Map<Object, Boolean> codecHdr = new WeakHashMap<>();
+    /** Encoder/decoder role from MediaCodec factory methods (weakly keyed). */
+    private final Map<Object, Boolean> codecKind = new WeakHashMap<>();
+    private final Map<Object, Boolean> codecInputRole = new WeakHashMap<>();
     private final Map<SurfaceTexture, WeakReference<Surface>> camera1Surfaces = new WeakHashMap<>();
     private final Map<SurfaceTexture, int[]> surfaceTextureSizes = new WeakHashMap<>();
     private final Set<SurfaceTexture> proxyTextures =
@@ -215,29 +218,44 @@ public class MainHook implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     if (param.args.length >= 2
                             && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
-                        int w = (Integer) param.args[0];
-                        int h = (Integer) param.args[1];
-                        if (w > 0 && h > 0) {
-                            synchronized (mapLock) {
-                                recorderSizes.put(param.thisObject, new int[]{w, h});
-                                // Apps may call getSurface() before setVideoSize().
-                                // Update any surface already handed out for it.
-                                Iterator<Map.Entry<Surface, WeakReference<Object>>> it =
-                                        recorderSurfaces.entrySet().iterator();
-                                while (it.hasNext()) {
-                                    Map.Entry<Surface, WeakReference<Object>> e = it.next();
-                                    Object rec = e.getValue() != null ? e.getValue().get() : null;
-                                    if (rec == null) {
-                                        it.remove();
-                                    } else if (rec == param.thisObject) {
-                                        surfaceSizes.put(e.getKey(), new int[]{w, h});
-                                    }
-                                }
-                            }
-                        }
+                        recordRecorderSize(param.thisObject,
+                                (Integer) param.args[0], (Integer) param.args[1]);
                     }
                 }
             });
+            // CamcorderProfile / EncoderProfiles.VideoProfile set the video
+            // size inside native code without calling Java setVideoSize() on
+            // some releases. Record the size from the profile object so the
+            // proxy is created with the real recording dimensions on those
+            // phones as well.
+            try {
+                XposedBridge.hookAllMethods(recCls, "setProfile", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.args.length < 1 || param.args[0] == null) return;
+                        Object profile = param.args[0];
+                        int w = getIntMember(profile, "videoFrameWidth", "getVideoFrameWidth");
+                        int h = getIntMember(profile, "videoFrameHeight", "getVideoFrameHeight");
+                        recordRecorderSize(param.thisObject, w, h);
+                    }
+                });
+            } catch (Throwable t) {
+                log("recorder setProfile hook failed: " + t);
+            }
+            try {
+                XposedBridge.hookAllMethods(recCls, "setVideoProfile", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.args.length < 1 || param.args[0] == null) return;
+                        Object profile = param.args[0];
+                        int w = getIntMember(profile, "getWidth", "width");
+                        int h = getIntMember(profile, "getHeight", "height");
+                        recordRecorderSize(param.thisObject, w, h);
+                    }
+                });
+            } catch (Throwable t) {
+                log("recorder setVideoProfile hook failed: " + t);
+            }
             XposedBridge.hookAllMethods(recCls, "getSurface", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
@@ -263,24 +281,94 @@ public class MainHook implements IXposedHookLoadPackage {
         // not downgraded through the 8-bit EGL proxy.
         try {
             Class<?> codecCls = XposedHelpers.findClass("android.media.MediaCodec", cl);
+            // Remember whether each instance is an encoder or decoder so the
+            // Surface passed to configure() by a decoder (its output/display
+            // surface) is never mistaken for an encoder input surface.
+            try {
+                XposedBridge.hookAllMethods(codecCls, "createEncoderByType", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.getResult() != null) {
+                            synchronized (mapLock) {
+                                codecKind.put(param.getResult(), Boolean.TRUE);
+                            }
+                        }
+                    }
+                });
+                XposedBridge.hookAllMethods(codecCls, "createDecoderByType", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.getResult() != null) {
+                            synchronized (mapLock) {
+                                codecKind.put(param.getResult(), Boolean.FALSE);
+                            }
+                        }
+                    }
+                });
+                XposedBridge.hookAllMethods(codecCls, "createByCodecName", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.getResult() == null) return;
+                        String name = param.args.length > 0 && param.args[0] != null
+                                ? String.valueOf(param.args[0]) : "";
+                        String lower = name.toLowerCase(java.util.Locale.ROOT);
+                        boolean looksEncoder = lower.contains("encoder")
+                                || lower.contains(".enc") || lower.contains("_enc");
+                        boolean looksDecoder = lower.contains("decoder")
+                                || lower.contains(".dec") || lower.contains("_dec");
+                        if (looksEncoder || looksDecoder) {
+                            synchronized (mapLock) {
+                                codecKind.put(param.getResult(), looksEncoder);
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                log("MediaCodec role hooks failed: " + t);
+            }
             XposedBridge.hookAllMethods(codecCls, "configure", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     MediaFormat format = null;
+                    Surface inputSurface = null;
                     for (Object arg : param.args) {
                         if (arg instanceof MediaFormat) {
                             format = (MediaFormat) arg;
-                            break;
+                        } else if (arg instanceof Surface) {
+                            inputSurface = (Surface) arg;
                         }
                     }
                     int w = format != null ? getFormatInt(format, MediaFormat.KEY_WIDTH, 0) : 0;
                     int h = format != null ? getFormatInt(format, MediaFormat.KEY_HEIGHT, 0) : 0;
                     boolean hdr = isHdrOr10BitFormat(format);
+                    int[] sz;
+                    boolean effectiveHdr;
+                    boolean inputRole;
                     synchronized (mapLock) {
-                        codecSizes.put(param.thisObject, new int[]{w, h});
-                        codecHdr.put(param.thisObject, hdr);
+                        Boolean knownRole = codecKind.get(param.thisObject);
+                        if (format != null) {
+                            sz = new int[]{w, h};
+                            effectiveHdr = hdr;
+                            inputRole = knownRole != null
+                                    ? knownRole : formatLooksLikeEncoder(format);
+                            codecSizes.put(param.thisObject, sz);
+                            codecHdr.put(param.thisObject, effectiveHdr);
+                            codecInputRole.put(param.thisObject, inputRole);
+                        } else {
+                            sz = codecSizes.get(param.thisObject);
+                            effectiveHdr = Boolean.TRUE.equals(codecHdr.get(param.thisObject));
+                            Boolean prevRole = codecInputRole.get(param.thisObject);
+                            inputRole = prevRole != null
+                                    ? prevRole : Boolean.TRUE.equals(knownRole);
+                        }
                     }
-                    if (hdr) log("MediaCodec configured HDR/10-bit; input surface will pass through");
+                    if (inputSurface != null && inputRole) {
+                        registerCodecInputSurface(inputSurface, sz, effectiveHdr,
+                                "configure");
+                    }
+                    if (effectiveHdr && inputRole) {
+                        log("MediaCodec configured HDR/10-bit; input surface will pass through");
+                    }
                 }
             });
             XposedBridge.hookAllMethods(codecCls, "createInputSurface", new XC_MethodHook() {
@@ -288,23 +376,34 @@ public class MainHook implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     Object result = param.getResult();
                     if (!(result instanceof Surface)) return;
-                    Surface surface = (Surface) result;
-                    int[] sz;
-                    boolean hdr;
-                    synchronized (mapLock) {
-                        sz = codecSizes.get(param.thisObject);
-                        hdr = Boolean.TRUE.equals(codecHdr.get(param.thisObject));
-                        encoderCache.put(surface, true);
-                        if (sz != null && sz[0] > 0 && sz[1] > 0) {
-                            surfaceSizes.put(surface, sz);
-                        }
-                        if (hdr) passthrough.add(surface);
-                    }
-                    log("encoder surface (MediaCodec) created"
-                            + (sz != null && sz[0] > 0 ? " " + sz[0] + "x" + sz[1] : "")
-                            + (hdr ? " (HDR/10-bit passthrough)" : ""));
+                    registerCodecInputSurface((Surface) result,
+                            codecSizeFor(param.thisObject), codecIsHdr(param.thisObject),
+                            "createInputSurface");
                 }
             });
+            // API 34+: configure() may omit the surface and setInputSurface()
+            // attaches an existing surface later (common with persistent
+            // input surfaces reused across encoder sessions).
+            try {
+                XposedBridge.hookAllMethods(codecCls, "setInputSurface", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.args.length < 1 || !(param.args[0] instanceof Surface)) return;
+                        boolean inputRole;
+                        synchronized (mapLock) {
+                            Boolean role = codecInputRole.get(param.thisObject);
+                            if (role == null) role = codecKind.get(param.thisObject);
+                            inputRole = Boolean.TRUE.equals(role);
+                        }
+                        if (!inputRole) return;
+                        registerCodecInputSurface((Surface) param.args[0],
+                                codecSizeFor(param.thisObject), codecIsHdr(param.thisObject),
+                                "setInputSurface");
+                    }
+                });
+            } catch (Throwable t) {
+                log("MediaCodec setInputSurface hook failed: " + t);
+            }
             log("MediaCodec encoder hook installed");
         } catch (Throwable t) {
             log("MediaCodec hook failed: " + t);
@@ -1092,6 +1191,78 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     // ------------------------------------------------------------------
+    // Encoder metadata helpers (MediaRecorder / MediaCodec)
+    // ------------------------------------------------------------------
+
+    private void recordRecorderSize(Object recorder, int w, int h) {
+        if (recorder == null || w <= 0 || h <= 0) return;
+        synchronized (mapLock) {
+            recorderSizes.put(recorder, new int[]{w, h});
+            // Apps may call getSurface() before setVideoSize()/setProfile().
+            // Update any surface already handed out for this recorder.
+            Iterator<Map.Entry<Surface, WeakReference<Object>>> it =
+                    recorderSurfaces.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Surface, WeakReference<Object>> e = it.next();
+                Object rec = e.getValue() != null ? e.getValue().get() : null;
+                if (rec == null) {
+                    it.remove();
+                } else if (rec == recorder) {
+                    surfaceSizes.put(e.getKey(), new int[]{w, h});
+                }
+            }
+        }
+    }
+
+    private static int getIntMember(Object obj, String... names) {
+        if (obj == null) return 0;
+        for (String name : names) {
+            if (name == null) continue;
+            try {
+                if (name.startsWith("get")) {
+                    Method m = obj.getClass().getMethod(name);
+                    Object v = m.invoke(obj);
+                    if (v instanceof Integer) return (Integer) v;
+                }
+                Field f = obj.getClass().getField(name);
+                Object v = f.get(obj);
+                if (v instanceof Integer) return (Integer) v;
+            } catch (Throwable ignored) {
+            }
+        }
+        return 0;
+    }
+
+    private int[] codecSizeFor(Object codec) {
+        synchronized (mapLock) {
+            return codecSizes.get(codec);
+        }
+    }
+
+    private boolean codecIsHdr(Object codec) {
+        synchronized (mapLock) {
+            return Boolean.TRUE.equals(codecHdr.get(codec));
+        }
+    }
+
+    private void registerCodecInputSurface(Surface surface, int[] sz, boolean hdr,
+                                           String origin) {
+        if (surface == null) return;
+        int w = sz != null ? sz[0] : 0;
+        int h = sz != null ? sz[1] : 0;
+        synchronized (mapLock) {
+            encoderCache.put(surface, true);
+            if (w > 0 && h > 0) {
+                surfaceSizes.put(surface, new int[]{w, h});
+            }
+            if (hdr) passthrough.add(surface);
+        }
+        log("encoder surface (MediaCodec) " + origin
+                + (w > 0 && h > 0 ? " " + w + "x" + h : "")
+                + (hdr ? " (HDR/10-bit passthrough)" : ""));
+    }
+
+    // ------------------------------------------------------------------
     // MediaFormat helpers
     // ------------------------------------------------------------------
 
@@ -1102,6 +1273,18 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         return def;
+    }
+
+    private static boolean formatLooksLikeEncoder(MediaFormat format) {
+        if (format == null) return false;
+        try {
+            return format.containsKey(MediaFormat.KEY_BIT_RATE)
+                    || format.containsKey(MediaFormat.KEY_FRAME_RATE)
+                    || format.containsKey(MediaFormat.KEY_I_FRAME_INTERVAL)
+                    || format.containsKey(MediaFormat.KEY_COLOR_FORMAT);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isHdrOr10BitFormat(MediaFormat format) {
@@ -1329,7 +1512,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     || surfaceFormat == PixelFormat.RGB_565
                     || surfaceFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                     || (surfaceFormat <= 0
-                    && (preview || encoder || stBacked || camera1Hint));
+                    && (preview || encoder || stBacked || camera1Hint
+                    || surfaceUtilsFailLogged));
             if (!formatSafe) {
                 synchronized (mapLock) {
                     passthrough.add(original);
@@ -1380,7 +1564,10 @@ public class MainHook implements IXposedHookLoadPackage {
             // orientation. Display streams use the full transform matrix.
             boolean tikTok = "com.zhiliaoapp.musically".equals(currentPackage);
             boolean fullMatrix = !tikTok && !encoder;
-            boolean trackingCandidate = tikTok || preview || encoder || camera1Hint;
+            // Any proxied (non-passthrough) camera stream can feed the tracker
+            // when classification helpers are unavailable on older ROMs; an
+            // encoder stream still takes over as source once it is live.
+            boolean trackingCandidate = true;
             GlProxyRenderer.Proxy proxy = renderer.createProxy(
                     original, fullMatrix, trackingCandidate, encoder);
             if (proxy == null) {

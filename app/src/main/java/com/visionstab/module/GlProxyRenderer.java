@@ -69,8 +69,8 @@ public class GlProxyRenderer {
         public int bufW;
         public int bufH;
         /** Last size applied to surfaceTexture, to skip redundant resets. */
-        int appliedW;
-        int appliedH;
+        volatile int appliedW;
+        volatile int appliedH;
         public float aspect = 1f;
         public boolean landscape = true;
         public boolean mismatchLogged;
@@ -301,11 +301,16 @@ public class GlProxyRenderer {
         thread.start();
         handler = new Handler(thread.getLooper());
         handler.post(() -> {
+            glThread = Thread.currentThread();
             // Camera preview is latency sensitive; keep the GL/tracking thread
             // above ordinary background work so UI/main-thread load cannot
-            // starve frame rendering on low-end phones.
-            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
-            glThread = Thread.currentThread();
+            // starve frame rendering on low-end phones. Some OEM policies
+            // restrict thread priority; never let that abort EGL init.
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " setThreadPriority failed (continuing): " + t);
+            }
             try {
                 initEgl();
                 compileProgram();
@@ -576,12 +581,30 @@ public class GlProxyRenderer {
             } else {
                 System.arraycopy(FLIP_Y_MATRIX, 0, p.matrix, 0, 16);
             }
+            int geomW = 0;
+            int geomH = 0;
             if (queryBufferSize(pst, bufferSizeScratch)
                     && bufferSizeScratch[0] > 0 && bufferSizeScratch[1] > 0) {
-                p.bufW = bufferSizeScratch[0];
-                p.bufH = bufferSizeScratch[1];
-                p.aspect = (float) p.bufW / (float) p.bufH;
-                p.landscape = p.bufW >= p.bufH;
+                geomW = bufferSizeScratch[0];
+                geomH = bufferSizeScratch[1];
+            } else {
+                // Hidden getBufferSize() can be blocked or missing on some
+                // ROMs. The configured camera/encoder size applied through
+                // SurfaceTexture.setDefaultBufferSize is still authoritative
+                // and, unlike the target EGL surface, does not depend on the
+                // preview View's screen geometry or letterboxing.
+                int aw = p.appliedW;
+                int ah = p.appliedH;
+                if (aw > 0 && ah > 0) {
+                    geomW = aw;
+                    geomH = ah;
+                }
+            }
+            if (geomW > 0 && geomH > 0) {
+                p.bufW = geomW;
+                p.bufH = geomH;
+                p.aspect = (float) geomW / (float) geomH;
+                p.landscape = geomW >= geomH;
             }
             if (!p.loggedGeom) {
                 p.loggedGeom = true;
@@ -778,7 +801,8 @@ public class GlProxyRenderer {
     /**
      * Reads SurfaceTexture.getBufferSize() through cached reflection. Marks
      * the path unavailable on the first failure so the caller falls back to
-     * the EGL surface size instead of paying a thrown exception per frame.
+     * the configured buffer size (or the EGL surface size) instead of paying
+     * a thrown exception per frame.
      */
     private boolean queryBufferSize(SurfaceTexture st, int[] out) {
         if (bufferSizeReflectFailed) return false;
@@ -803,7 +827,7 @@ public class GlProxyRenderer {
             return false;
         } catch (Throwable t) {
             bufferSizeReflectFailed = true;
-            log("getBufferSize unavailable, using EGL surface size: " + t);
+            log("getBufferSize unavailable, using configured/EGL surface size: " + t);
             return false;
         }
     }
@@ -994,21 +1018,65 @@ public class GlProxyRenderer {
             throw new IllegalStateException("eglInitialize failed");
         }
 
-        int[] configAttribs = {
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL_RECORDABLE_ANDROID, 1,
-                EGL14.EGL_NONE
+        // Preferred config is RGBA8888 + RECORDABLE_ANDROID (required by most
+        // encoder input surfaces). Some OEM EGL drivers reject alpha or the
+        // recordable flag on the first match; fall back instead of disabling
+        // stabilization completely on those phones.
+        int[][] configAttempts = {
+                {
+                        EGL14.EGL_RED_SIZE, 8,
+                        EGL14.EGL_GREEN_SIZE, 8,
+                        EGL14.EGL_BLUE_SIZE, 8,
+                        EGL14.EGL_ALPHA_SIZE, 8,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL_RECORDABLE_ANDROID, 1,
+                        EGL14.EGL_NONE
+                },
+                {
+                        EGL14.EGL_RED_SIZE, 8,
+                        EGL14.EGL_GREEN_SIZE, 8,
+                        EGL14.EGL_BLUE_SIZE, 8,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_SURFACE_TYPE,
+                        EGL14.EGL_WINDOW_BIT | EGL14.EGL_PBUFFER_BIT,
+                        EGL_RECORDABLE_ANDROID, 1,
+                        EGL14.EGL_NONE
+                },
+                {
+                        EGL14.EGL_RED_SIZE, 8,
+                        EGL14.EGL_GREEN_SIZE, 8,
+                        EGL14.EGL_BLUE_SIZE, 8,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_SURFACE_TYPE,
+                        EGL14.EGL_WINDOW_BIT | EGL14.EGL_PBUFFER_BIT,
+                        EGL14.EGL_NONE
+                },
+                {
+                        EGL14.EGL_RED_SIZE, 5,
+                        EGL14.EGL_GREEN_SIZE, 6,
+                        EGL14.EGL_BLUE_SIZE, 5,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_SURFACE_TYPE,
+                        EGL14.EGL_WINDOW_BIT | EGL14.EGL_PBUFFER_BIT,
+                        EGL14.EGL_NONE
+                }
         };
         EGLConfig[] configs = new EGLConfig[1];
         int[] numConfigs = new int[1];
-        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, configs.length, numConfigs, 0) || numConfigs[0] < 1) {
+        config = null;
+        for (int i = 0; i < configAttempts.length; i++) {
+            EGL14.eglGetError(); // drain stale error from a failed attempt
+            if (EGL14.eglChooseConfig(display, configAttempts[i], 0,
+                    configs, 0, configs.length, numConfigs, 0)
+                    && numConfigs[0] >= 1) {
+                config = configs[0];
+                if (i > 0) log("EGL config fallback level " + i);
+                break;
+            }
+        }
+        if (config == null) {
             throw new IllegalStateException("no EGL config");
         }
-        config = configs[0];
 
         int[] contextAttribs = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE};
         context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0);

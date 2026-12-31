@@ -189,7 +189,7 @@ public class MainActivity extends Activity {
 
     private void updateStatus() {
         if (status == null) return;
-        String version = "0.4.5";
+        String version = "0.4.6";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Throwable ignored) {

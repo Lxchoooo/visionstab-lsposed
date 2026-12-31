@@ -565,6 +565,40 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     Camera1 recording is preview-only, HDR/10-bit streams pass through, and
     low-texture motion can still defeat matching.
 
+- [x] Phase 2.2.6 (0.4.6):
+  - **Broader phone / camera-pipeline compatibility (tracker unchanged).**
+  - **Persistent MediaCodec input surfaces.** Track encoder/decoder roles
+    from `createEncoderByType`, `createDecoderByType` and
+    `createByCodecName`, and associate input surfaces passed through
+    `configure(format, surface, ...)` or API 34 `setInputSurface()`. Apps
+    that reuse persistent input surfaces now get the configured buffer
+    size, encoder PTS forwarding, encoder tracking precedence and HDR/10-bit
+    passthrough. Decoder output surfaces are never misclassified.
+  - **MediaRecorder profile sizes.** Read the video dimensions from
+    `setProfile(CamcorderProfile)` and `setVideoProfile(VideoProfile)` as
+    well as `setVideoSize()`, so recorders that set size in native code get
+    the right proxy geometry, including surfaces handed out before the size
+    call.
+  - **EGL config fallback.** If an OEM driver rejects the preferred
+    RGBA8888 + `EGL_RECORDABLE_ANDROID` config, fall back to RGB888 +
+    recordable, RGB888, then RGB565 instead of disabling all stabilization.
+    A restricted `Process.setThreadPriority` can no longer abort EGL init.
+  - **Geometry / classification fallback.** When hidden
+    `SurfaceTexture.getBufferSize()` is blocked or missing, use the applied
+    configured camera/encoder buffer size before the target EGL surface
+    size, avoiding wrong aspect/buffer orientation from a letterboxed
+    preview View. If hidden `SurfaceUtils` classification is missing on
+    older ROMs, non-passthrough camera streams remain proxyable and eligible
+    as tracking sources, with the encoder still taking over when live.
+  - Verification: full module Java sources compile with `javac` (Android
+    API 34 + Xposed API 82; only the pre-existing MainActivity deprecation
+    warning). `Probe` passes all five landscape/portrait sequences and
+    zoom/coverage math; all nine `EncoderPtsAligner` clock cases pass.
+    Tracker/filter code is unchanged, so offline real-clip and synthetic
+    metrics remain those of 0.4.5. Known limits unchanged: Camera1 recording
+    is preview-only, HDR/10-bit streams pass through, and low-texture motion
+    can still defeat matching.
+
 ## Install
 
 1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
