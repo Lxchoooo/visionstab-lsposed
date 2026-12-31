@@ -40,8 +40,11 @@ package com.visionstab.module;
  * velocity gain (0.25 of the critically damped beta): a steady rotation pan
  * does not build up counter-rotation against the crop clamp, while the lower
  * cutoff and slower velocity state avoid passing the high-frequency jitter
- * that dominates the noisier rotation estimate. Its state is projected
- * inside the same clamp budget.
+ * that dominates the noisier rotation estimate. Rotation output is also
+ * scaled by a slowly adapted texture-confidence gain: on low-texture scenes
+ * the rotation fit is noise-dominated, so fading rotation out avoids adding
+ * rotation jitter instead of removing it. Its state is projected inside the
+ * same clamp budget.
  *
  * Output (buffer fractions, s right and t down; angle in radians in the
  * same sense):
@@ -235,6 +238,15 @@ public class MotionTracker {
     int lastBlocks;
     int lastInliers;
     float lastSad;
+    // Scene texture drives rotation confidence: rotation is the noisy term
+    // when a frame has little spatial texture, so its output gain fades in
+    // with a slow average texture rather than switching per frame (which
+    // would itself modulate the rotation amplitude as jitter).
+    private float lastTex;
+    private float texSlow = -1f;
+    private float rotGain = 1f;
+    private static final float ROT_TEX_FULL = 18f;
+    private static final float TEX_SLOW_RATE = 0.05f;
     /** Frames that failed matching/fit, since reset. */
     int failCount;
 
@@ -281,6 +293,9 @@ public class MotionTracker {
         hasLastMotion = false;
         failStreak = 0;
         stepVelS = stepVelT = stepVelA = 0f;
+        lastTex = 0f;
+        texSlow = -1f;
+        rotGain = 1f;
         motion[0] = motion[1] = motion[2] = 0f;
     }
 
@@ -343,6 +358,7 @@ public class MotionTracker {
         // SAD focused on geometry instead of exposure.
         int bias = brightnessBias(prevBuf, gray);
 
+        float texSum = 0f;
         int count = 0;
         for (int iy = 0; iy < gridY.length && count < MAX_BLOCKS; iy++) {
             int cy = gridY[iy];
@@ -356,6 +372,7 @@ public class MotionTracker {
                 dys[count] = m[1];
                 sads[count] = m[2];
                 float tex = blockTexture(prevBuf, cx - HALF, cy - HALF);
+                texSum += tex;
                 float tw = tex / (tex + TEX_HALF);
                 weights[count] = tw * tw / (1f + m[2] * 0.15f);
                 rxs[count] = rx;
@@ -367,6 +384,7 @@ public class MotionTracker {
         lastBlocks = count;
         lastInliers = 0;
         lastSad = 0f;
+        lastTex = count > 0 ? texSum / count : 0f;
         if (count < 8) { failCount++; return failStep(dt); }
 
         for (int i = 0; i < count; i++) rw[i] = 1f;
@@ -537,6 +555,10 @@ public class MotionTracker {
         lastTh = th;
         lastSc = sc;
         hasLastMotion = true;
+        if (texSlow < 0f) texSlow = lastTex;
+        else texSlow += TEX_SLOW_RATE * (lastTex - texSlow);
+        rotGain = texSlow >= ROT_TEX_FULL ? 1f
+                : (texSlow <= 0f ? 0f : texSlow / ROT_TEX_FULL);
 
         float dS = clamp(tx / W * cropFx, MAX_STEP_SHIFT);
         float dT = clamp(ty / H * cropFy, MAX_STEP_SHIFT);
@@ -624,7 +646,7 @@ public class MotionTracker {
     private float[] output() {
         motion[0] = deadband(clamp(posX - smoothX, MAX_SHIFT), DEADBAND_S);
         motion[1] = deadband(clamp(posY - smoothY, MAX_SHIFT), DEADBAND_T);
-        motion[2] = deadband(clamp(posA - smoothA, MAX_ROT), DEADBAND_ROT);
+        motion[2] = deadband(clamp(posA - smoothA, MAX_ROT), DEADBAND_ROT) * rotGain;
         return motion;
     }
 

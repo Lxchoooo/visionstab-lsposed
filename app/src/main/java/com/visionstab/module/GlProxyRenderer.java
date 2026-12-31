@@ -80,10 +80,8 @@ public class GlProxyRenderer {
         int createFailCount;
         long lastCreateFailLogNanos;
         long lastErrorLogNanos;
-        /** Last presentation timestamp queued to the encoder surface. */
-        long lastPresentationNanos;
-        /** Constant shift applied if sensor PTS starts after a fallback PTS. */
-        long sensorPtsOffset;
+        /** Per-encoder clock alignment and monotonic PTS fallback. */
+        final EncoderPtsAligner ptsAligner = new EncoderPtsAligner();
         boolean presentationFailedLogged;
     }
 
@@ -562,24 +560,6 @@ public class GlProxyRenderer {
         }
     }
 
-    /**
-     * Converts a camera sensor timestamp to the monotonic timebase used by
-     * the EGL surface and MediaRecorder audio. Camera2 sensor timestamps are
-     * either monotonic or elapsedRealtime (includes deep sleep); comparing
-     * the stamp with both clocks at the current frame identifies the source
-     * even when the two clocks have drifted far apart after a long suspend.
-     */
-    private static long encoderMonotonicPts(long frameStamp, long monoNow) {
-        if (frameStamp <= 0L) return 0L;
-        long bootNow = SystemClock.elapsedRealtimeNanos();
-        long errMono = Math.abs(frameStamp - monoNow);
-        long errBoot = Math.abs(frameStamp - bootNow);
-        if (errBoot < errMono) {
-            return frameStamp - (bootNow - monoNow);
-        }
-        return frameStamp;
-    }
-
     private void render(Proxy p) {
         if (p == null || p.released || p.failed || initFailed) return;
         SurfaceTexture pst = p.surfaceTexture;
@@ -760,32 +740,16 @@ public class GlProxyRenderer {
                 // (measured on 0.4.0: 63/651 frame gaps >=38 ms around a 33 ms
                 // mean, while content motion stayed a steady 30 fps). Forward
                 // the camera timestamp captured above, keeping it strictly
-                // monotonic for MediaCodec. Sensor timestamps may use the
-                // elapsedRealtime (includes deep sleep) timebase while EGL and
-                // MediaRecorder audio use monotonic; mixing them adds the
-                // suspend-time skew as a leading empty edit in the MP4, so
-                // convert the sensor clock to monotonic first. If a fallback
-                // timestamp already moved the clock past the sensor clock,
-                // shift the whole sensor timeline once (constant offset keeps
-                // the cadence exact instead of using fallback every frame).
-                long sensorPts = encoderMonotonicPts(frameStamp, now);
-                long pts;
-                if (sensorPts > 0L) {
-                    pts = sensorPts + p.sensorPtsOffset;
-                    if (p.lastPresentationNanos > 0L && pts <= p.lastPresentationNanos) {
-                        long shift = p.lastPresentationNanos + 1_000_000L - pts;
-                        p.sensorPtsOffset += shift;
-                        pts += shift;
-                    }
-                } else {
-                    pts = now;
-                    if (p.lastPresentationNanos > 0L && pts <= p.lastPresentationNanos) {
-                        pts = p.lastPresentationNanos + 1_000_000L;
-                    }
-                }
-                if (EGLExt.eglPresentationTimeANDROID(display, p.eglSurface, pts)) {
-                    p.lastPresentationNanos = pts;
-                } else if (!p.presentationFailedLogged) {
+                // monotonic for MediaCodec. The aligner converts known sensor
+                // clocks (monotonic or elapsedRealtime across deep sleep) to
+                // the EGL/MediaRecorder monotonic base, anchors vendor-specific
+                // clock bases once, and falls back to render time when a stamp
+                // is missing or invalid, so other devices cannot recreate the
+                // skewed-edit duration bug or a 1 ms-per-frame clamp.
+                long pts = p.ptsAligner.align(frameStamp, now,
+                        SystemClock.elapsedRealtimeNanos());
+                if (!EGLExt.eglPresentationTimeANDROID(display, p.eglSurface, pts)
+                        && !p.presentationFailedLogged) {
                     p.presentationFailedLogged = true;
                     log("eglPresentationTimeANDROID failed err=0x"
                             + Integer.toHexString(EGL14.eglGetError())

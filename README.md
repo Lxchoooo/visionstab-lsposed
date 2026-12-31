@@ -534,6 +534,37 @@ TikTok, the stock camera or any Camera2/CameraX/Camera1 app.
     limit: clips already recorded with the skewed edit list need a remux to
     remove the empty edit; the module fix applies to new recordings.
 
+- [x] Phase 2.2.5 (0.4.5):
+  - **Universal encoder clock alignment.** `EncoderPtsAligner` replaces the
+    one-shot monotonic/elapsedRealtime comparison for encoder input surfaces.
+    It maps monotonic and `elapsedRealtime` sensor stamps onto the monotonic
+    EGL/MediaRecorder timebase across deep-sleep skew, anchors a vendor-
+    specific sensor clock once with a constant offset (keeping the exact
+    frame cadence), re-anchors on a clock reset or timebase jump, and falls
+    back to render time for missing, duplicate, or backwards stamps without
+    injecting a 1 ms-per-frame monotonic clamp.
+  - **Texture-confident rotation.** Low-texture scenes made the rotation
+    estimate noise-dominated and could increase rotation jitter. Rotation
+    output now fades in with a slow average block-texture gain
+    (`ROT_TEX_FULL` = 18 on the 0-255 gradient scale): normally textured
+    scenes are unchanged, while low-texture scenes reduce noisy rotation
+    instead of amplifying it. The gain is slow so it does not modulate
+    rotation amplitude from frame to frame.
+  - **Offline replay evidence.** Tracker jitter reduction on the real clips
+    is unchanged for translation and improves rotation on `smoothcam`
+    -36.8 -> +4.7 %, `raw1219` -15.1 -> +0.5 %, `raw1217` 18.0 -> 20.3 %,
+    `raw1218` 15.7 -> 16.9 %, with `new1229` (49.8 %) and `out1229` (15.1 %)
+    unchanged. Synthetic scenes are unchanged except `lowtex` rotation
+    14.3 -> 25.5 %; no new failures or step/clamp saturation. Local `Probe`
+    passes all five landscape/portrait sequences and zoom/coverage checks.
+  - Verification: full module Java sources compile with `javac` (Android API
+    34 + Xposed API 82; only the pre-existing MainActivity deprecation
+    warning). The standalone `EncoderPtsAligner` clock cases
+    (monotonic, elapsedRealtime, unknown clock, missing/duplicate/backwards
+    stamp, reset, jump, deep-sleep gap) all pass. Known limits unchanged:
+    Camera1 recording is preview-only, HDR/10-bit streams pass through, and
+    low-texture motion can still defeat matching.
+
 ## Install
 
 1. Install LSPosed (Magisk), or the Vector-TS fork (`zygisk_vector`; the
